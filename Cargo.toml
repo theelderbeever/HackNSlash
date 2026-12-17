@@ -1,0 +1,3 @@
+[workspace]
+resolver = "3"
+members = ["hns", "hns-combat", "hns-core"]

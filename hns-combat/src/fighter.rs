@@ -4,8 +4,9 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::{
-    ActionState, HalfArc, Intents, Length, Lock, Weapon, Window, intent::CommandBuffer,
-    simulation::Knockback,
+    ActionState, HalfArc, Intents, Length, Lock, Shield, Weapon, Window,
+    intent::CommandBuffer,
+    simulation::{Knockback, SIMULATION_HZ},
 };
 
 /// Anything that fights. Spawn it with a [`Faction`], [`Position`] and [`Facing`], plus whatever
@@ -22,6 +23,7 @@ use crate::{
 pub struct Fighter {
     pub profile: Handle<FighterProfile>,
     pub weapon: Handle<Weapon>,
+    pub shield: Option<Handle<Shield>>,
 }
 
 /// Fighters of different factions can hit each other.
@@ -40,6 +42,7 @@ pub struct FighterProfile {
     pub poise: Length,
     /// Ticks without being hit before poise refills.
     pub poise_recovery: u16,
+    pub stamina: StaminaProfile,
     /// Radius of the body, in metres.
     pub radius: Length,
     /// Metres per second.
@@ -52,6 +55,16 @@ pub struct FighterProfile {
     /// Metres within which an enemy can be locked on to. Going beyond it ends the lock.
     pub lock_range: Length,
     pub dodge: Dodge,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaminaProfile {
+    pub max: Length,
+    /// Regained per second.
+    pub recovery: Length,
+    /// Ticks after spending before recovery starts.
+    pub delay: u16,
 }
 
 /// Attacks turn toward the nearest enemy inside this cone.
@@ -90,6 +103,7 @@ struct RawProfile {
     health: Length,
     poise: Length,
     poise_recovery: u16,
+    stamina: StaminaProfile,
     radius: Length,
     speed: Length,
     turn_speed: Length,
@@ -103,7 +117,11 @@ impl TryFrom<RawProfile> for FighterProfile {
     type Error = ProfileError;
 
     fn try_from(raw: RawProfile) -> Result<Self, Self::Error> {
-        for (name, value) in [("health", raw.health), ("radius", raw.radius)] {
+        for (name, value) in [
+            ("health", raw.health),
+            ("stamina", raw.stamina.max),
+            ("radius", raw.radius),
+        ] {
             if value.get() == 0.0 {
                 return Err(ProfileError::Zero(name));
             }
@@ -115,6 +133,7 @@ impl TryFrom<RawProfile> for FighterProfile {
             health: raw.health,
             poise: raw.poise,
             poise_recovery: raw.poise_recovery,
+            stamina: raw.stamina,
             radius: raw.radius,
             speed: raw.speed,
             turn_speed: raw.turn_speed,
@@ -242,6 +261,49 @@ impl Poise {
     }
 }
 
+/// Pays for attacks and blocked hits.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct Stamina {
+    current: f32,
+    max: f32,
+    ticks_since_spent: u16,
+}
+
+impl Stamina {
+    pub(crate) fn full(max: Length) -> Self {
+        Self {
+            current: max.get(),
+            max: max.get(),
+            ticks_since_spent: 0,
+        }
+    }
+
+    pub fn fraction(&self) -> f32 {
+        self.current / self.max
+    }
+
+    pub(crate) fn can_afford(&self, cost: Length) -> bool {
+        self.current >= cost.get()
+    }
+
+    /// Returns whether this used up the last of it.
+    pub(crate) fn spend(&mut self, cost: f32) -> bool {
+        if cost > 0.0 {
+            self.ticks_since_spent = 0;
+        }
+        self.current = (self.current - cost).max(0.0);
+        self.current == 0.0
+    }
+
+    pub(crate) fn recover(&mut self, profile: StaminaProfile) {
+        self.ticks_since_spent = self.ticks_since_spent.saturating_add(1);
+        if self.ticks_since_spent > profile.delay {
+            let gain = profile.recovery.get() / f32::from(SIMULATION_HZ);
+            self.current = (self.current + gain).min(self.max);
+        }
+    }
+}
+
 /// Ticks left frozen by an impact.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct Hitstop(u16);
@@ -270,6 +332,7 @@ pub(crate) mod tests {
 
     pub(crate) const BRAWLER: &str = "(
         health: 100.0, poise: 20.0, poise_recovery: 60, radius: 0.5,
+        stamina: (max: 100.0, recovery: 60.0, delay: 10),
         speed: 6.0, turn_speed: 720.0, buffer: 8,
         aim: (range: 3.0, half_arc: 60.0), lock_range: 10.0,
         dodge: (distance: 3.0, travel: 10, recovery: 5, invulnerable: (1, 8)),

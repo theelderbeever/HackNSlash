@@ -1,3 +1,4 @@
+use bevy::prelude::FloatExt;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -8,6 +9,8 @@ pub enum QuantityError {
     Length(f32),
     #[error("{0} is not an angle above 0 and up to 180 degrees")]
     HalfArc(f32),
+    #[error("{0} is not a share from 0 to 1")]
+    Share(f32),
     #[error("window {from}..{until} is empty")]
     EmptyWindow { from: u16, until: u16 },
 }
@@ -28,6 +31,57 @@ pub struct Length(f32);
 impl Length {
     pub fn get(self) -> f32 {
         self.0
+    }
+}
+
+/// A fraction of a whole, from 0 to 1.
+///
+/// ```
+/// use hns_combat::{Length, Share};
+///
+/// let half = Share::try_from(0.5).unwrap();
+/// assert_eq!(Length::try_from(8.0).unwrap().scaled(half).get(), 4.0);
+/// assert!(Share::try_from(1.5).is_err());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Deserialize)]
+#[serde(try_from = "f32")]
+pub struct Share(f32);
+
+impl Share {
+    pub fn get(self) -> f32 {
+        self.0
+    }
+
+    /// How much of `whole` is covered by `part`, capped at all of it.
+    pub(crate) fn of(part: f32, whole: Length) -> Self {
+        if whole.0 > 0.0 {
+            Self((part / whole.0).clamp(0.0, 1.0))
+        } else {
+            Self(1.0)
+        }
+    }
+
+    /// Goes from `self` to the whole as `progress` does from none to all.
+    pub(crate) fn rising(self, progress: Share) -> Self {
+        Self(self.0.lerp(1.0, progress.0))
+    }
+}
+
+impl TryFrom<f32> for Share {
+    type Error = QuantityError;
+
+    fn try_from(value: f32) -> Result<Self, Self::Error> {
+        if (0.0..=1.0).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err(QuantityError::Share(value))
+        }
+    }
+}
+
+impl Length {
+    pub fn scaled(self, share: Share) -> Self {
+        Self(self.0 * share.0)
     }
 }
 

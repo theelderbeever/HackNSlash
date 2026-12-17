@@ -11,6 +11,8 @@ const STICK_DEADZONE: f32 = 0.2;
 
 /// Right stick travel that aims away from a lock. High enough that clicking the stick does not.
 const OVERRIDE_TILT: f32 = 0.5;
+const PAD_GUARD: GamepadButton = GamepadButton::LeftTrigger;
+const KEY_GUARD: KeyCode = KeyCode::ShiftLeft;
 const PAD_LOCK: GamepadButton = GamepadButton::RightThumb;
 const MOUSE_LOCK: MouseButton = MouseButton::Middle;
 
@@ -139,6 +141,12 @@ pub(crate) fn read(
         .into_iter()
         .find(|command| pressed(*command));
 
+    // A press released within one frame is no longer `pressed`, but still has to count.
+    let guard = keys.pressed(KEY_GUARD)
+        || keys.just_pressed(KEY_GUARD)
+        || gamepads
+            .iter()
+            .any(|pad| pad.pressed(PAD_GUARD) || pad.just_pressed(PAD_GUARD));
     let toggle_lock =
         mouse.just_pressed(MOUSE_LOCK) || gamepads.iter().any(|pad| pad.just_pressed(PAD_LOCK));
 
@@ -178,6 +186,7 @@ pub(crate) fn read(
             intents.toggle_lock();
         }
         intents.steer(to_ground(movement));
+        intents.guard(guard);
         if let Some(command) = command {
             intents.request(command);
         }
@@ -210,6 +219,7 @@ mod tests {
             Fighter {
                 profile: Handle::default(),
                 weapon: Handle::default(),
+                shield: None,
             },
         ));
         app
@@ -285,6 +295,7 @@ mod tests {
             let fighter = Fighter {
                 profile: profile.clone(),
                 weapon: Handle::default(),
+                shield: None,
             };
             app.world_mut()
                 .spawn((fighter, faction, Position::at(at), Facing(Dir2::X)))

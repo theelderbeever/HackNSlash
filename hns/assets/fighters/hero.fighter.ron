@@ -3,6 +3,8 @@
     health: 100.0,
     poise: 10.0,
     poise_recovery: 60,
+    // Pays for attacks, bashes and blocked hits. Recovers after `delay`, but not behind a shield.
+    stamina: (max: 100.0, recovery: 35.0, delay: 35),
     radius: 0.45,
     speed: 6.5,
     turn_speed: 1080.0,

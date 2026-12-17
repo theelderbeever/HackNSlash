@@ -3,7 +3,8 @@
 use bevy::prelude::*;
 use hns_ai::{Brain, Temperament};
 use hns_combat::{
-    ActionState, Arena, CombatSystems, Facing, Faction, Fighter, FighterProfile, Position, Weapon,
+    ActionState, Arena, CombatSystems, Facing, Faction, Fighter, FighterProfile, Position, Shield,
+    Weapon,
 };
 use hns_player::PlayerControlled;
 
@@ -15,12 +16,29 @@ pub struct DuelPlugin {
     pub spectate: bool,
 }
 
+/// Shields the player can swap between, with the buttons that pick them.
+const SHIELDS: [(GamepadButton, KeyCode, &str); 2] = [
+    (
+        GamepadButton::DPadLeft,
+        KeyCode::Digit1,
+        "shields/buckler.shield.ron",
+    ),
+    (
+        GamepadButton::DPadRight,
+        KeyCode::Digit2,
+        "shields/tower.shield.ron",
+    ),
+];
+
 #[derive(Resource)]
 struct Duel {
     settings: config::Duel,
     spectate: bool,
     hero: Handle<FighterProfile>,
     sword: Handle<Weapon>,
+    shields: [Handle<Shield>; SHIELDS.len()],
+    /// Index of the chosen shield. Kept between rounds.
+    chosen: usize,
     sentinel: Handle<FighterProfile>,
     glaive: Handle<Weapon>,
     temperament: Handle<Temperament>,
@@ -34,6 +52,8 @@ impl Plugin for DuelPlugin {
             spectate: self.spectate,
             hero: assets.load("fighters/hero.fighter.ron"),
             sword: assets.load("weapons/sword.weapon.ron"),
+            shields: SHIELDS.map(|(.., path)| assets.load(path)),
+            chosen: 0,
             sentinel: assets.load("fighters/sentinel.fighter.ron"),
             glaive: assets.load("weapons/glaive.weapon.ron"),
             temperament: assets.load("brains/sentinel.brain.ron"),
@@ -43,12 +63,48 @@ impl Plugin for DuelPlugin {
         })
         .insert_resource(duel)
         .add_systems(Startup, start)
-        .add_systems(FixedUpdate, rematch.after(CombatSystems));
+        .add_systems(
+            Update,
+            choose_shield.run_if(resource_exists::<ButtonInput<KeyCode>>),
+        )
+        .add_systems(
+            FixedUpdate,
+            (
+                swap_shield.before(CombatSystems),
+                rematch.after(CombatSystems),
+            ),
+        );
     }
 }
 
 fn start(mut commands: Commands, duel: Res<Duel>) {
     duel.spawn(&mut commands);
+}
+
+fn choose_shield(
+    mut duel: ResMut<Duel>,
+    gamepads: Query<&Gamepad>,
+    keys: Res<ButtonInput<KeyCode>>,
+) {
+    let chosen = SHIELDS.iter().position(|(button, key, _)| {
+        keys.just_pressed(*key) || gamepads.iter().any(|pad| pad.just_pressed(*button))
+    });
+    if let Some(chosen) = chosen {
+        duel.chosen = chosen;
+    }
+}
+
+/// Hands the player the chosen shield, waiting for any attack to finish with the current one.
+fn swap_shield(
+    duel: Res<Duel>,
+    mut players: Query<(&mut Fighter, &ActionState), With<PlayerControlled>>,
+) {
+    let chosen = &duel.shields[duel.chosen];
+    for (mut fighter, state) in &mut players {
+        if !state.is_attacking() && fighter.shield.as_ref() != Some(chosen) {
+            fighter.shield = Some(chosen.clone());
+        }
+    }
 }
 
 /// Starts a new round shortly after someone dies.
@@ -80,6 +136,7 @@ impl Duel {
             Fighter {
                 profile: self.hero.clone(),
                 weapon: self.sword.clone(),
+                shield: Some(self.shields[self.chosen].clone()),
             },
             Faction::Heroes,
             Position::at(-offset),
@@ -95,6 +152,7 @@ impl Duel {
             Fighter {
                 profile: self.sentinel.clone(),
                 weapon: self.glaive.clone(),
+                shield: None,
             },
             Faction::Foes,
             Position::at(offset),
@@ -109,7 +167,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use hns_ai::AiPlugin;
-    use hns_combat::{CombatPlugin, Health, HitLanded, Intents};
+    use hns_combat::{CombatPlugin, Health, HitLanded, HitOutcome, Intents};
 
     use super::*;
 
@@ -123,8 +181,10 @@ mod tests {
     fn count(mut landed: ResMut<Landed>, mut hits: MessageReader<HitLanded>) {
         for hit in hits.read() {
             landed.hits += 1;
-            landed.staggers += u32::from(hit.staggered);
-            landed.kills += u32::from(hit.lethal);
+            if let HitOutcome::Struck { staggered, lethal } = hit.outcome {
+                landed.staggers += u32::from(staggered);
+                landed.kills += u32::from(lethal);
+            }
         }
     }
 
@@ -153,6 +213,7 @@ mod tests {
         while admitted.iter(app.world()).count() < 2
             || app.world().resource::<Assets<Temperament>>().is_empty()
             || app.world().resource::<Assets<Weapon>>().len() < 2
+            || app.world().resource::<Assets<Shield>>().len() < SHIELDS.len()
         {
             assert!(Instant::now() < deadline, "shipped assets did not load");
             app.update();
@@ -174,6 +235,25 @@ mod tests {
         let landed = app.world().resource::<Landed>();
         assert!(landed.kills > 0, "{} hits", landed.hits);
         assert!(landed.staggers > 0);
+    }
+
+    #[test]
+    fn bull_rush_closes_the_distance_and_connects() {
+        let mut app = headless(false);
+        app.world_mut().resource_mut::<Duel>().chosen = 1;
+        let mut heroes = app
+            .world_mut()
+            .query_filtered::<(Entity, &Position), With<PlayerControlled>>();
+        let (hero, start) = heroes.single(app.world()).unwrap();
+        let start = start.get();
+        // Let the sentinel walk into rushing distance, but not into its own.
+        tick(&mut app, 25);
+        let mut intents = app.world_mut().get_mut::<Intents>(hero).unwrap();
+        intents.guard(true);
+        intents.request(hns_combat::Command::Light);
+        tick(&mut app, 50);
+        assert!(app.world().get::<Position>(hero).unwrap().get().x > start.x + 1.0);
+        assert!(app.world().resource::<Landed>().hits > 0);
     }
 
     #[test]

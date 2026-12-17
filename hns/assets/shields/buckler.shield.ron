@@ -1,0 +1,13 @@
+// Small shield: rewards timing. Blocking is expensive, so parry or bash instead of sitting behind it.
+#![enable(implicit_some)]
+(
+    // `cost` is stamina lost per point of damage blocked. `speed` is the share of full speed kept.
+    guard: (half_arc: 60.0, cost: 1.5, speed: 0.55, break_stagger: 50),
+    // `window` opens when the button is pressed. Pressing again inside `cooldown` only blocks.
+    parry: (window: 10, cooldown: 40, stagger: 70, hitstop: 8),
+    bash: (
+        startup: 10, active: 3, recovery: 20, dodge_from: 18,
+        reach: 1.7, half_arc: 40.0, lunge: 0.6, stamina: 15.0,
+        impact: (damage: 4.0, poise: 8.0, hitstop: 5, knockback: 0.8, stagger: 30, interrupts: true),
+    ),
+)

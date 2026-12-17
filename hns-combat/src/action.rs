@@ -1,14 +1,28 @@
 use bevy::prelude::*;
 
-use crate::{Command, FighterProfile, Move, MoveId, Phase, Weapon};
+use crate::{Arms, Command, FighterProfile, Move, MoveId, Parry, Phase};
 
 /// The one thing a fighter is doing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
     Ready,
-    Attack { id: MoveId, tick: u16 },
-    Dodge { direction: Dir2, tick: u16 },
-    Stagger { remaining: u16 },
+    Attack {
+        id: MoveId,
+        tick: u16,
+    },
+    /// Shield raised.
+    Guard,
+    /// The shield's own attack, whether a bash or a bull rush.
+    Bash {
+        tick: u16,
+    },
+    Dodge {
+        direction: Dir2,
+        tick: u16,
+    },
+    Stagger {
+        remaining: u16,
+    },
     Dead,
 }
 
@@ -18,12 +32,19 @@ pub struct ActionState {
     action: Action,
     serial: u32,
     struck: Vec<Entity>,
+    /// Where the current attack began.
+    origin: Vec2,
+    /// Ticks in which a raised guard still parries.
+    parry_left: u16,
+    /// Ticks until another press can open the parry window.
+    parry_rest: u16,
 }
 
 /// A command the current action allows right now.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Accepted {
     Attack(MoveId),
+    Bash,
     Dodge,
 }
 
@@ -33,6 +54,9 @@ impl ActionState {
             action: Action::Ready,
             serial: 0,
             struck: Vec::new(),
+            origin: Vec2::ZERO,
+            parry_left: 0,
+            parry_rest: 0,
         }
     }
 
@@ -45,14 +69,74 @@ impl ActionState {
         self.serial
     }
 
-    /// The attack in progress and how far through it the fighter is.
-    pub fn attack<'w>(&self, weapon: &'w Weapon) -> Option<(&'w Move, Phase)> {
+    /// The attack in progress, with weapon or shield, and how far through it the fighter is.
+    pub fn attack<'a>(&self, arms: Arms<'a>) -> Option<(&'a Move, Phase)> {
+        let (attack, tick) = self.swing(arms)?;
+        Some((attack, attack.phase(tick)))
+    }
+
+    pub(crate) fn swing<'a>(&self, arms: Arms<'a>) -> Option<(&'a Move, u16)> {
         match self.action {
-            Action::Attack { id, tick } => {
-                weapon.get(id).map(|attack| (attack, attack.phase(tick)))
-            }
+            Action::Attack { id, tick } => Some((arms.weapon.get(id)?, tick)),
+            Action::Bash { tick } => Some((&arms.shield?.bash, tick)),
             _ => None,
         }
+    }
+
+    pub fn is_attacking(&self) -> bool {
+        matches!(self.action, Action::Attack { .. } | Action::Bash { .. })
+    }
+
+    /// Whether a raised shield is between the fighter and whatever it faces.
+    pub(crate) fn is_blocking(&self, arms: Arms) -> bool {
+        match self.action {
+            Action::Guard => true,
+            Action::Bash { .. } => {
+                arms.shield.is_some_and(|shield| shield.braced)
+                    && matches!(
+                        self.attack(arms),
+                        Some((_, Phase::Startup(_) | Phase::Active(_)))
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_parrying(&self) -> bool {
+        self.action == Action::Guard && self.parry_left > 0
+    }
+
+    /// Times a parry from now, unless the last attempt was too recent.
+    pub(crate) fn open_parry(&mut self, parry: Parry) {
+        if self.parry_rest == 0 {
+            self.parry_left = parry.window.get();
+            self.parry_rest = parry.cooldown;
+        }
+    }
+
+    /// Ends a successful parry, allowing the next one straight away.
+    pub(crate) fn finish_parry(&mut self) {
+        self.parry_left = 0;
+        self.parry_rest = 0;
+    }
+
+    /// Raises or lowers the shield if the current action allows it. A tapped guard stays up for
+    /// the whole parry window.
+    pub(crate) fn update_guard(&mut self, held: bool, arms: Arms) {
+        let wanted = arms.shield.is_some() && (held || self.parry_left > 0);
+        match self.action {
+            Action::Guard if !wanted => self.begin(Action::Ready),
+            Action::Ready if wanted => self.begin(Action::Guard),
+            Action::Attack { .. } | Action::Bash { .. } if wanted && self.can_cancel(arms) => {
+                self.begin(Action::Guard);
+            }
+            _ => {}
+        }
+    }
+
+    fn can_cancel(&self, arms: Arms) -> bool {
+        self.swing(arms)
+            .is_some_and(|(attack, tick)| tick >= attack.dodge_from)
     }
 
     pub fn is_dead(&self) -> bool {
@@ -73,15 +157,47 @@ impl ActionState {
         self.struck.clear();
     }
 
+    /// Begins an attack from `origin`, which is where its momentum is measured from.
+    pub(crate) fn begin_attack(&mut self, action: Action, origin: Vec2) {
+        self.begin(action);
+        self.origin = origin;
+    }
+
+    /// Metres gained along `facing` since the current attack began.
+    pub(crate) fn travelled(&self, position: Vec2, facing: Dir2) -> f32 {
+        (position - self.origin).dot(*facing)
+    }
+
+    /// Skips a charge to its recovery once it has hit something.
+    pub(crate) fn end_charge(&mut self, arms: Arms) {
+        let Some((attack, _)) = self.swing(arms) else {
+            return;
+        };
+        if attack.momentum.is_none() {
+            return;
+        }
+        let recovery_from = attack.startup + attack.active.get();
+        if let Action::Attack { tick, .. } | Action::Bash { tick } = &mut self.action {
+            *tick = recovery_from;
+        }
+    }
+
     /// Moves the current action on by one tick, returning to ready when it finishes.
-    pub(crate) fn advance(&mut self, weapon: &Weapon, profile: &FighterProfile) {
+    pub(crate) fn advance(&mut self, arms: Arms, profile: &FighterProfile) {
+        self.parry_left = self.parry_left.saturating_sub(1);
+        self.parry_rest = self.parry_rest.saturating_sub(1);
         let finished = match &mut self.action {
-            Action::Ready | Action::Dead => false,
+            Action::Ready | Action::Guard | Action::Dead => false,
             Action::Attack { id, tick } => {
                 *tick += 1;
-                weapon
+                arms.weapon
                     .get(*id)
                     .is_none_or(|attack| *tick >= attack.duration())
+            }
+            Action::Bash { tick } => {
+                *tick += 1;
+                arms.shield
+                    .is_none_or(|shield| *tick >= shield.bash.duration())
             }
             Action::Dodge { tick, .. } => {
                 *tick += 1;
@@ -97,18 +213,23 @@ impl ActionState {
         }
     }
 
-    pub(crate) fn accept(&self, command: Command, weapon: &Weapon) -> Option<Accepted> {
+    /// `guarding` is whether guard is held, which turns a light attack into a bash.
+    pub(crate) fn accept(&self, command: Command, guarding: bool, arms: Arms) -> Option<Accepted> {
         match (self.action, command) {
-            (Action::Ready, Command::Dodge) => Some(Accepted::Dodge),
-            (Action::Ready, _) => weapon.opener(command).map(Accepted::Attack),
-            (Action::Attack { id, tick }, Command::Dodge) => weapon
-                .get(id)
-                .is_some_and(|attack| tick >= attack.dodge_from)
-                .then_some(Accepted::Dodge),
-            (Action::Attack { id, tick }, _) => weapon
-                .get(id)?
-                .follow_up(command, tick)
-                .map(Accepted::Attack),
+            (Action::Ready | Action::Guard, Command::Dodge) => Some(Accepted::Dodge),
+            (Action::Ready | Action::Guard, Command::Light)
+                if guarding && arms.shield.is_some() =>
+            {
+                Some(Accepted::Bash)
+            }
+            (Action::Ready | Action::Guard, _) => arms.weapon.opener(command).map(Accepted::Attack),
+            (Action::Attack { .. } | Action::Bash { .. }, Command::Dodge) => {
+                self.can_cancel(arms).then_some(Accepted::Dodge)
+            }
+            (Action::Attack { .. } | Action::Bash { .. }, _) => {
+                let (attack, tick) = self.swing(arms)?;
+                attack.follow_up(command, tick).map(Accepted::Attack)
+            }
             (Action::Dodge { .. } | Action::Stagger { .. } | Action::Dead, _) => None,
         }
     }
@@ -126,7 +247,14 @@ impl ActionState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{fighter::tests::brawler, weapon::tests::fists};
+    use crate::{Weapon, fighter::tests::brawler, weapon::tests::fists};
+
+    fn unshielded(weapon: &Weapon) -> Arms<'_> {
+        Arms {
+            weapon,
+            shield: None,
+        }
+    }
 
     fn jabbing_at(tick: u16) -> (ActionState, Weapon) {
         let weapon = fists();
@@ -143,7 +271,9 @@ mod tests {
         for (tick, allowed) in [(5, false), (6, true), (11, true), (12, false)] {
             let (state, weapon) = jabbing_at(tick);
             assert_eq!(
-                state.accept(Command::Light, &weapon).is_some(),
+                state
+                    .accept(Command::Light, false, unshielded(&weapon))
+                    .is_some(),
                 allowed,
                 "tick {tick}"
             );
@@ -153,9 +283,15 @@ mod tests {
     #[test]
     fn dodge_cancels_only_late_in_the_attack() {
         let (early, weapon) = jabbing_at(8);
-        assert_eq!(early.accept(Command::Dodge, &weapon), None);
+        assert_eq!(
+            early.accept(Command::Dodge, false, unshielded(&weapon)),
+            None
+        );
         let (late, weapon) = jabbing_at(9);
-        assert_eq!(late.accept(Command::Dodge, &weapon), Some(Accepted::Dodge));
+        assert_eq!(
+            late.accept(Command::Dodge, false, unshielded(&weapon)),
+            Some(Accepted::Dodge)
+        );
     }
 
     #[test]
@@ -163,9 +299,12 @@ mod tests {
         let (weapon, profile) = (fists(), brawler());
         let mut state = ActionState::ready();
         state.begin(Action::Stagger { remaining: 2 });
-        state.advance(&weapon, &profile);
-        assert_eq!(state.accept(Command::Dodge, &weapon), None);
-        state.advance(&weapon, &profile);
+        state.advance(unshielded(&weapon), &profile);
+        assert_eq!(
+            state.accept(Command::Dodge, false, unshielded(&weapon)),
+            None
+        );
+        state.advance(unshielded(&weapon), &profile);
         assert_eq!(state.action(), Action::Ready);
     }
 

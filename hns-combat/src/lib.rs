@@ -9,6 +9,7 @@ mod fighter;
 mod intent;
 mod lock;
 mod quantity;
+mod shield;
 mod simulation;
 mod strike;
 mod weapon;
@@ -16,11 +17,12 @@ mod weapon;
 pub use action::{Action, ActionState};
 pub use fighter::{
     Aim, Dodge, Facing, Faction, Fighter, FighterProfile, Health, Hitstop, Poise, Position,
-    ProfileError,
+    ProfileError, Stamina, StaminaProfile,
 };
 pub use intent::{Command, Intents};
 pub use lock::Lock;
-pub use quantity::{HalfArc, Length, QuantityError, Window};
-pub use simulation::{Arena, CombatPlugin, CombatSystems, HitLanded, SIMULATION_HZ};
+pub use quantity::{HalfArc, Length, QuantityError, Share, Window};
+pub use shield::{Armory, Arms, Guard, Parry, Shield, ShieldError};
+pub use simulation::{Arena, CombatPlugin, CombatSystems, HitLanded, HitOutcome, SIMULATION_HZ};
 pub use strike::Strike;
-pub use weapon::{Chain, Impact, Move, MoveId, Phase, Weapon, WeaponError};
+pub use weapon::{Chain, Impact, Momentum, Move, MoveId, Phase, Weapon, WeaponError};

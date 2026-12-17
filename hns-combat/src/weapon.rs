@@ -5,7 +5,7 @@ use hns_core::RonAsset;
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::{Command, HalfArc, Length, Window};
+use crate::{Command, HalfArc, Length, Share, Window};
 
 /// Index of a move within the [`Weapon`] that issued it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +23,7 @@ pub struct MoveId(usize);
 ///     moves: {
 ///         "jab": (
 ///             startup: 4, active: 2, recovery: 10, dodge_from: 8,
-///             reach: 1.5, half_arc: 45.0, lunge: 0.2,
+///             reach: 1.5, half_arc: 45.0, lunge: 0.2, stamina: 5.0,
 ///             impact: (damage: 5.0, poise: 5.0, hitstop: 3, knockback: 0.5, stagger: 12),
 ///         ),
 ///     },
@@ -66,14 +66,20 @@ pub struct Move {
     pub startup: u16,
     pub active: NonZeroU16,
     pub recovery: u16,
-    /// First tick that can be cancelled into a dodge.
+    /// First tick that can be cancelled into a dodge or a guard.
     pub dodge_from: u16,
     pub chain: Option<Chain>,
     pub reach: Length,
     pub half_arc: HalfArc,
-    /// Distance stepped forward during startup and active.
+    /// First tick of the step forward, which lasts until active ends.
+    pub lunge_from: u16,
+    /// Distance stepped forward.
     pub lunge: Length,
+    /// Stamina needed to start the move, and spent by it.
+    pub stamina: Length,
     pub impact: Impact,
+    /// Present on charges.
+    pub momentum: Option<Momentum>,
 }
 
 /// When a move can cancel into the next one, and which.
@@ -93,6 +99,36 @@ pub struct Impact {
     pub hitstop: u16,
     pub knockback: Length,
     pub stagger: u16,
+    /// Staggers a target that is still winding up an attack, whatever its poise.
+    #[serde(default)]
+    pub interrupts: bool,
+}
+
+/// Makes a move pick up speed over its lunge and hit harder the further it has travelled. It stops
+/// at the first thing it hits. The move's [`Impact`] is what it delivers at full power.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Momentum {
+    /// Share of the impact delivered without travelling at all.
+    pub floor: Share,
+    /// Metres travelled to reach full power.
+    pub full_at: Length,
+    /// Metres travelled before the move can interrupt.
+    pub interrupt_from: Length,
+}
+
+impl Impact {
+    fn scaled(self, share: Share) -> Self {
+        let ticks = |ticks: u16| (f32::from(ticks) * share.get()).round() as u16;
+        Self {
+            damage: self.damage.scaled(share),
+            poise: self.poise.scaled(share),
+            hitstop: ticks(self.hitstop),
+            knockback: self.knockback.scaled(share),
+            stagger: ticks(self.stagger),
+            interrupts: self.interrupts,
+        }
+    }
 }
 
 /// Where in a move a tick falls, with progress through that phase from 0 to 1.
@@ -120,6 +156,36 @@ impl Move {
         }
     }
 
+    /// What the move does to a target after covering `travelled` metres.
+    pub(crate) fn impact_after(&self, travelled: f32) -> Impact {
+        let Some(momentum) = self.momentum else {
+            return self.impact;
+        };
+        let covered = Share::of(travelled, momentum.full_at);
+        Impact {
+            interrupts: self.impact.interrupts && travelled >= momentum.interrupt_from.get(),
+            ..self.impact.scaled(momentum.floor.rising(covered))
+        }
+    }
+
+    /// Distance stepped forward on `tick`.
+    pub(crate) fn step(&self, tick: u16) -> f32 {
+        let until = self.startup + self.active.get();
+        if (self.lunge_from..until).contains(&tick) {
+            let ticks = f32::from(until - self.lunge_from);
+            let gone = f32::from(tick - self.lunge_from);
+            let share = if self.momentum.is_some() {
+                // Constant acceleration from standing.
+                (2.0 * gone + 1.0) / (ticks * ticks)
+            } else {
+                ticks.recip()
+            };
+            self.lunge.get() * share
+        } else {
+            0.0
+        }
+    }
+
     /// The follow-up for `command`, if this tick allows it.
     pub fn follow_up(&self, command: Command, tick: u16) -> Option<MoveId> {
         let chain = self.chain.as_ref()?;
@@ -141,6 +207,8 @@ pub enum WeaponError {
     UnknownMove(String),
     #[error("move `{0}` lasts too many ticks")]
     TooLong(String),
+    #[error("move `{0}` starts its lunge after it stops being active")]
+    LateLunge(String),
     #[error("move `{name}` lasts {duration} ticks but refers to tick {tick}")]
     PastEnd {
         name: String,
@@ -159,7 +227,7 @@ struct RawWeapon {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawMove {
+pub(crate) struct RawMove {
     startup: u16,
     active: NonZeroU16,
     recovery: u16,
@@ -168,8 +236,13 @@ struct RawMove {
     chain: Option<RawChain>,
     reach: Length,
     half_arc: HalfArc,
+    #[serde(default)]
+    lunge_from: u16,
     lunge: Length,
+    stamina: Length,
     impact: Impact,
+    #[serde(default)]
+    momentum: Option<Momentum>,
 }
 
 #[derive(Deserialize)]
@@ -207,7 +280,7 @@ impl TryFrom<RawWeapon> for Weapon {
 }
 
 impl RawMove {
-    fn parse(
+    pub(crate) fn parse(
         &self,
         name: &str,
         resolve: impl Fn(&String) -> Result<MoveId, WeaponError>,
@@ -217,6 +290,9 @@ impl RawMove {
             .checked_add(self.active.get())
             .and_then(|ticks| ticks.checked_add(self.recovery))
             .ok_or_else(|| WeaponError::TooLong(name.to_owned()))?;
+        if self.lunge_from >= self.startup + self.active.get() {
+            return Err(WeaponError::LateLunge(name.to_owned()));
+        }
         let within = |tick: u16| {
             if tick <= duration {
                 Ok(tick)
@@ -248,8 +324,11 @@ impl RawMove {
             chain,
             reach: self.reach,
             half_arc: self.half_arc,
+            lunge_from: self.lunge_from,
             lunge: self.lunge,
+            stamina: self.stamina,
             impact: self.impact,
+            momentum: self.momentum,
         })
     }
 }
@@ -266,12 +345,12 @@ pub(crate) mod tests {
             "jab": (
                 startup: 4, active: 2, recovery: 8, dodge_from: 9,
                 chain: Some((window: (6, 12), light: Some("cross"))),
-                reach: 1.5, half_arc: 45.0, lunge: 0.0,
+                reach: 1.5, half_arc: 45.0, lunge: 0.0, stamina: 10.0,
                 impact: (damage: 10.0, poise: 10.0, hitstop: 3, knockback: 1.0, stagger: 20),
             ),
             "cross": (
                 startup: 6, active: 2, recovery: 12, dodge_from: 14,
-                reach: 1.5, half_arc: 45.0, lunge: 0.0,
+                reach: 1.5, half_arc: 45.0, lunge: 0.0, stamina: 10.0,
                 impact: (damage: 25.0, poise: 30.0, hitstop: 6, knockback: 2.0, stagger: 30),
             ),
         },
@@ -290,6 +369,18 @@ pub(crate) mod tests {
         assert!(matches!(jab.phase(5), Phase::Active(_)));
         assert!(matches!(jab.phase(6), Phase::Recovery(_)));
         assert_eq!(jab.duration(), 14);
+    }
+
+    #[test]
+    fn lunge_covers_its_distance_once_it_starts() {
+        let weapon: Weapon =
+            ron::from_str(&FISTS.replacen("lunge: 0.0", "lunge_from: 4, lunge: 3.0", 1)).unwrap();
+        let jab = weapon.get(weapon.light).unwrap();
+        let steps: Vec<f32> = (0..jab.duration()).map(|tick| jab.step(tick)).collect();
+        assert_eq!(steps[3], 0.0);
+        assert!((steps.iter().sum::<f32>() - 3.0).abs() < 1e-5);
+        let late = FISTS.replacen("lunge: 0.0", "lunge_from: 6, lunge: 3.0", 1);
+        assert!(ron::from_str::<Weapon>(&late).is_err());
     }
 
     #[test]

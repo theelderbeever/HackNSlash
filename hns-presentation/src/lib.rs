@@ -26,7 +26,13 @@ impl Plugin for PresentationPlugin {
             RunFixedMainLoop,
             (
                 (body::dress, hud::add_bars),
-                (body::place, body::swing, body::flash, body::tint),
+                (
+                    body::place,
+                    body::swing,
+                    body::pose_shield,
+                    body::flash,
+                    body::tint,
+                ),
                 hud::update_bars,
             )
                 .chain()

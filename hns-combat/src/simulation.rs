@@ -2,9 +2,9 @@ use bevy::{ecs::query::QueryData, prelude::*};
 use hns_core::RonAssetPlugin;
 
 use crate::{
-    Action, ActionState, Facing, Faction, Fighter, FighterProfile, Health, Hitstop, Impact,
-    Intents, Lock, Phase, Poise, Position, Strike, Weapon, action::Accepted, intent::CommandBuffer,
-    lock::update_locks,
+    Action, ActionState, Armory, Facing, Faction, Fighter, FighterProfile, Guard, Health, Hitstop,
+    Impact, Intents, Lock, Parry, Phase, Poise, Position, Shield, Stamina, Strike, Weapon,
+    action::Accepted, intent::CommandBuffer, lock::update_locks,
 };
 
 /// Every duration in combat data counts these ticks, so changing it rescales all timings.
@@ -27,20 +27,28 @@ pub struct Arena {
     pub radius: f32,
 }
 
-/// An attack connected.
+/// An attack connected, whether or not it was defended.
 #[derive(Message, Debug, Clone, Copy)]
 pub struct HitLanded {
     pub attacker: Entity,
     pub target: Entity,
     pub impact: Impact,
-    pub staggered: bool,
-    pub lethal: bool,
+    pub outcome: HitOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitOutcome {
+    Struck { staggered: bool, lethal: bool },
+    Blocked,
+    GuardBroken,
+    Parried,
 }
 
 impl Plugin for CombatPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins((
             RonAssetPlugin::<Weapon>::new(),
+            RonAssetPlugin::<Shield>::new(),
             RonAssetPlugin::<FighterProfile>::new(),
         ))
         .insert_resource(Time::<Fixed>::from_hz(f64::from(SIMULATION_HZ)))
@@ -90,9 +98,11 @@ fn admit_fighters(
 ) {
     for (entity, fighter) in &fighters {
         if let Some(profile) = profiles.get(&fighter.profile) {
-            commands
-                .entity(entity)
-                .insert((Health::full(profile.health), Poise::full()));
+            commands.entity(entity).insert((
+                Health::full(profile.health),
+                Poise::full(),
+                Stamina::full(profile.stamina.max),
+            ));
         }
     }
 }
@@ -115,10 +125,11 @@ struct Actor {
     buffer: &'static mut CommandBuffer,
     state: &'static mut ActionState,
     poise: &'static mut Poise,
+    stamina: &'static mut Stamina,
 }
 
 fn advance_actions(
-    weapons: Res<Assets<Weapon>>,
+    armory: Armory,
     profiles: Res<Assets<FighterProfile>>,
     mut targets: Local<Vec<Target>>,
     mut actors: Query<Actor>,
@@ -135,35 +146,62 @@ fn advance_actions(
     );
 
     for mut actor in &mut actors {
-        // Commands are taken even while frozen, so hitstop never swallows a press.
+        // Presses are taken even while frozen, so hitstop never swallows a press.
         if let Some(command) = actor.intents.take_command() {
             actor.buffer.push(command);
         }
-        if actor.hitstop.is_frozen() {
-            continue;
-        }
-        let (Some(weapon), Some(profile)) = (
-            weapons.get(&actor.fighter.weapon),
+        let guard_pressed = actor.intents.take_guard_press();
+        let (Some(arms), Some(profile)) = (
+            armory.get(actor.fighter),
             profiles.get(&actor.fighter.profile),
         ) else {
             continue;
         };
+        if guard_pressed && let Some(parry) = arms.shield.and_then(|shield| shield.parry) {
+            actor.state.open_parry(parry);
+        }
+        if actor.hitstop.is_frozen() {
+            continue;
+        }
 
         actor.poise.recover(profile.poise_recovery);
-        actor.state.advance(weapon, profile);
+        actor.state.advance(arms, profile);
+        if actor.state.action() != Action::Guard {
+            actor.stamina.recover(profile.stamina);
+        }
 
+        let guarding = actor.intents.is_guarding();
+        // An unaffordable attack stays buffered, in case stamina recovers in time.
         let accepted = actor
             .buffer
             .peek()
-            .and_then(|command| actor.state.accept(command, weapon));
-        match accepted {
-            Some(Accepted::Attack(id)) => {
+            .and_then(|command| actor.state.accept(command, guarding, arms))
+            .and_then(|accepted| {
+                let attack = match accepted {
+                    Accepted::Attack(id) => arms.weapon.get(id)?,
+                    Accepted::Bash => &arms.shield?.bash,
+                    Accepted::Dodge => return Some((accepted, None)),
+                };
+                actor
+                    .stamina
+                    .can_afford(attack.stamina)
+                    .then_some((accepted, Some(attack.stamina)))
+            });
+        if let Some((_, Some(cost))) = accepted {
+            actor.stamina.spend(cost.get());
+        }
+        match accepted.map(|(accepted, _)| accepted) {
+            Some(attack @ (Accepted::Attack(_) | Accepted::Bash)) => {
                 actor.facing.0 = actor.intents.tracked(actor.lock).unwrap_or_else(|| {
                     let wanted = actor.intents.heading().unwrap_or(actor.facing.0);
                     let origin = actor.position.get();
                     aim(profile, *actor.faction, origin, wanted, &targets)
                 });
-                actor.state.begin(Action::Attack { id, tick: 0 });
+                let action = match attack {
+                    Accepted::Attack(id) => Action::Attack { id, tick: 0 },
+                    _ => Action::Bash { tick: 0 },
+                };
+                actor.state.begin_attack(action, actor.position.get());
                 actor.buffer.clear();
             }
             Some(Accepted::Dodge) => {
@@ -172,7 +210,10 @@ fn advance_actions(
                 actor.state.begin(Action::Dodge { direction, tick: 0 });
                 actor.buffer.clear();
             }
-            None => actor.buffer.age(profile.buffer),
+            None => {
+                actor.buffer.age(profile.buffer);
+                actor.state.update_guard(guarding, arms);
+            }
         }
     }
 }
@@ -211,7 +252,7 @@ struct Mover {
 }
 
 fn move_fighters(
-    weapons: Res<Assets<Weapon>>,
+    armory: Armory,
     profiles: Res<Assets<FighterProfile>>,
     mut movers: Query<Mover, With<Health>>,
 ) {
@@ -221,29 +262,32 @@ fn move_fighters(
         if mover.hitstop.is_frozen() {
             continue;
         }
-        let (Some(weapon), Some(profile)) = (
-            weapons.get(&mover.fighter.weapon),
+        let (Some(arms), Some(profile)) = (
+            armory.get(mover.fighter),
             profiles.get(&mover.fighter.profile),
         ) else {
             continue;
         };
 
         let step = match mover.state.action() {
-            Action::Ready => {
+            action @ (Action::Ready | Action::Guard) => {
                 let tracked = mover.intents.tracked(mover.lock);
                 if let Some(heading) = tracked.or_else(|| mover.intents.heading()) {
                     let max_turn = profile.turn_speed.get().to_radians() * tick_seconds;
                     mover.facing.turn_toward(heading, max_turn);
                 }
-                mover.intents.movement() * profile.speed.get() * tick_seconds
+                let share = match arms.shield {
+                    Some(shield) if action == Action::Guard => shield.guard.speed.get(),
+                    _ => 1.0,
+                };
+                mover.intents.movement() * profile.speed.get() * share * tick_seconds
             }
-            Action::Attack { .. } => match mover.state.attack(weapon) {
-                Some((attack, Phase::Startup(_) | Phase::Active(_))) => {
-                    let ticks = attack.startup + attack.active.get();
-                    mover.facing.0 * (attack.lunge.get() / f32::from(ticks))
-                }
-                _ => Vec2::ZERO,
-            },
+            Action::Attack { .. } | Action::Bash { .. } => mover
+                .state
+                .swing(arms)
+                .map_or(Vec2::ZERO, |(attack, tick)| {
+                    mover.facing.0 * attack.step(tick)
+                }),
             Action::Dodge { direction, tick } if tick < profile.dodge.travel.get() => {
                 direction * (profile.dodge.distance.get() / f32::from(profile.dodge.travel.get()))
             }
@@ -298,6 +342,15 @@ struct Hit {
     target: Entity,
     direction: Vec2,
     impact: Impact,
+    /// Caught the target winding up an attack it can be knocked out of.
+    interrupts: bool,
+    defense: Option<Defense>,
+}
+
+/// How a raised shield met a hit.
+enum Defense {
+    Block(Guard),
+    Parry(Parry),
 }
 
 #[derive(QueryData)]
@@ -311,6 +364,7 @@ struct Combatant {
     state: &'static mut ActionState,
     health: &'static mut Health,
     poise: &'static mut Poise,
+    stamina: &'static mut Stamina,
     hitstop: &'static mut Hitstop,
     knockback: &'static mut Knockback,
     buffer: &'static mut CommandBuffer,
@@ -319,17 +373,17 @@ struct Combatant {
 /// Finds every hit before applying any, so fighters that strike on the same tick trade blows
 /// instead of the first one in query order winning.
 fn resolve_hits(
-    weapons: Res<Assets<Weapon>>,
+    armory: Armory,
     profiles: Res<Assets<FighterProfile>>,
     mut hits: Local<Vec<Hit>>,
     mut landed: MessageWriter<HitLanded>,
     mut combatants: Query<Combatant>,
 ) {
     for attacker in &combatants {
-        let Some(weapon) = weapons.get(&attacker.fighter.weapon) else {
+        let Some(arms) = armory.get(attacker.fighter) else {
             continue;
         };
-        let Some((attack, Phase::Active(_))) = attacker.state.attack(weapon) else {
+        let Some((attack, Phase::Active(_))) = attacker.state.attack(arms) else {
             continue;
         };
         let strike = Strike {
@@ -338,6 +392,7 @@ fn resolve_hits(
             reach: attack.reach,
             half_arc: attack.half_arc,
         };
+        let impact = attack.impact_after(attacker.state.travelled(strike.origin, strike.facing));
         for target in &combatants {
             let Some(profile) = profiles.get(&target.fighter.profile) else {
                 continue;
@@ -347,22 +402,53 @@ fn resolve_hits(
                 && !target.state.is_invulnerable(profile)
                 && strike.hits(target.position.get(), profile.radius.get())
             {
+                let direction = (target.position.get() - strike.origin)
+                    .try_normalize()
+                    .unwrap_or(*strike.facing);
+                let target_arms = armory.get(target.fighter);
+                let defense = target_arms
+                    .filter(|arms| target.state.is_blocking(*arms))
+                    .and_then(|arms| arms.shield)
+                    .filter(|shield| {
+                        target.facing.0.angle_to(-direction).abs()
+                            <= shield.guard.half_arc.radians()
+                    })
+                    .map(|shield| match shield.parry {
+                        Some(parry) if target.state.is_parrying() => Defense::Parry(parry),
+                        _ => Defense::Block(shield.guard),
+                    });
+                let winding_up = target_arms
+                    .and_then(|arms| target.state.attack(arms))
+                    .is_some_and(|(_, phase)| matches!(phase, Phase::Startup(_)));
                 hits.push(Hit {
                     attacker: attacker.entity,
                     target: target.entity,
-                    direction: (target.position.get() - strike.origin)
-                        .try_normalize()
-                        .unwrap_or(*strike.facing),
-                    impact: attack.impact,
+                    direction,
+                    impact,
+                    interrupts: impact.interrupts && winding_up,
+                    defense,
                 });
             }
         }
     }
 
     for hit in hits.drain(..) {
+        let hitstop = match hit.defense {
+            Some(Defense::Parry(parry)) => parry.hitstop,
+            _ => hit.impact.hitstop,
+        };
         if let Ok(mut attacker) = combatants.get_mut(hit.attacker) {
             attacker.state.record_strike(hit.target);
-            attacker.hitstop.freeze(hit.impact.hitstop);
+            if let Some(arms) = armory.get(attacker.fighter) {
+                attacker.state.end_charge(arms);
+            }
+            attacker.hitstop.freeze(hitstop);
+            // It may have been killed by a trade on this tick.
+            if let Some(Defense::Parry(parry)) = hit.defense
+                && !attacker.state.is_dead()
+            {
+                attacker.stagger(parry.stagger);
+            }
         }
         let Ok(mut target) = combatants.get_mut(hit.target) else {
             continue;
@@ -375,37 +461,62 @@ fn resolve_hits(
             continue;
         }
 
-        target.health.damage(hit.impact.damage);
-        target.hitstop.freeze(hit.impact.hitstop);
-        let lethal = target.health.is_depleted();
-        let staggered = target.poise.damage(hit.impact.poise, profile.poise);
-        if lethal || staggered {
-            target.state.begin(if lethal {
-                Action::Dead
-            } else {
-                Action::Stagger {
-                    remaining: hit.impact.stagger,
+        target.hitstop.freeze(hitstop);
+        let outcome = match hit.defense {
+            Some(Defense::Parry(_)) => {
+                target.state.finish_parry();
+                HitOutcome::Parried
+            }
+            Some(Defense::Block(guard)) => {
+                if target
+                    .stamina
+                    .spend(hit.impact.damage.get() * guard.cost.get())
+                {
+                    target.stagger(guard.break_stagger);
+                    HitOutcome::GuardBroken
+                } else {
+                    HitOutcome::Blocked
                 }
-            });
-            target.buffer.clear();
-            target
-                .knockback
-                .push(hit.direction, hit.impact.knockback.get());
-        }
+            }
+            None => {
+                target.health.damage(hit.impact.damage);
+                let lethal = target.health.is_depleted();
+                let staggered =
+                    target.poise.damage(hit.impact.poise, profile.poise) || hit.interrupts;
+                if lethal {
+                    target.state.begin(Action::Dead);
+                    target.buffer.clear();
+                } else if staggered {
+                    target.stagger(hit.impact.stagger);
+                }
+                if lethal || staggered {
+                    target
+                        .knockback
+                        .push(hit.direction, hit.impact.knockback.get());
+                }
+                HitOutcome::Struck { staggered, lethal }
+            }
+        };
         landed.write(HitLanded {
             attacker: hit.attacker,
             target: hit.target,
             impact: hit.impact,
-            staggered,
-            lethal,
+            outcome,
         });
+    }
+}
+
+impl CombatantItem<'_, '_> {
+    fn stagger(&mut self, ticks: u16) {
+        self.state.begin(Action::Stagger { remaining: ticks });
+        self.buffer.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Command, fighter::tests::brawler, weapon::tests::fists};
+    use crate::{Command, fighter::tests::brawler, shield::tests::plank, weapon::tests::fists};
 
     /// Two identical fighters facing each other within reach.
     struct Duel {
@@ -427,12 +538,17 @@ mod tests {
                 .world_mut()
                 .resource_mut::<Assets<Weapon>>()
                 .add(fists());
+            let shield = app
+                .world_mut()
+                .resource_mut::<Assets<Shield>>()
+                .add(plank());
             let mut spawn = |faction, x, facing| {
                 app.world_mut()
                     .spawn((
                         Fighter {
                             profile: profile.clone(),
                             weapon: weapon.clone(),
+                            shield: Some(shield.clone()),
                         },
                         faction,
                         Position::at(Vec2::new(x, 0.0)),
@@ -473,6 +589,7 @@ mod tests {
             let fighter = Fighter {
                 profile: fighter.profile.clone(),
                 weapon: fighter.weapon.clone(),
+                shield: None,
             };
             let foe = self
                 .app
@@ -484,7 +601,11 @@ mod tests {
         }
 
         fn intents(&mut self) -> Mut<'_, Intents> {
-            self.app.world_mut().get_mut(self.hero).unwrap()
+            self.intents_of(self.hero)
+        }
+
+        fn intents_of(&mut self, fighter: Entity) -> Mut<'_, Intents> {
+            self.app.world_mut().get_mut(fighter).unwrap()
         }
 
         fn locked(&self) -> Option<Entity> {
@@ -565,6 +686,201 @@ mod tests {
         *duel.app.world_mut().get_mut(other).unwrap() = Position::at(Vec2::new(0.0, 15.0));
         duel.ticks(1);
         assert_eq!(duel.locked(), None);
+    }
+
+    impl Duel {
+        fn guard(&mut self, fighter: Entity, held: bool) {
+            self.app
+                .world_mut()
+                .get_mut::<Intents>(fighter)
+                .unwrap()
+                .guard(held);
+        }
+
+        fn is_staggered(&self, fighter: Entity) -> bool {
+            matches!(
+                self.get::<ActionState>(fighter).action(),
+                Action::Stagger { .. }
+            )
+        }
+    }
+
+    #[test]
+    fn blocking_trades_stamina_for_health() {
+        let mut duel = Duel::new();
+        duel.guard(duel.foe, true);
+        // Outlast the parry window.
+        duel.ticks(10);
+        duel.request(duel.hero, Command::Light);
+        duel.ticks(20);
+        assert_eq!(duel.get::<Health>(duel.foe).fraction(), 1.0);
+        // Ten damage at two stamina each, with none recovered behind the shield.
+        assert_eq!(duel.get::<Stamina>(duel.foe).fraction(), 0.8);
+        assert!(!duel.is_staggered(duel.hero));
+    }
+
+    #[test]
+    fn guard_does_not_cover_the_back() {
+        let mut duel = Duel::new();
+        duel.app.world_mut().get_mut::<Facing>(duel.foe).unwrap().0 = Dir2::X;
+        duel.guard(duel.foe, true);
+        duel.request(duel.hero, Command::Light);
+        duel.ticks(20);
+        assert_eq!(duel.get::<Health>(duel.foe).fraction(), 0.9);
+    }
+
+    #[test]
+    fn running_out_of_stamina_breaks_the_guard() {
+        let mut duel = Duel::new();
+        duel.guard(duel.foe, true);
+        duel.ticks(10);
+        duel.app
+            .world_mut()
+            .get_mut::<Stamina>(duel.foe)
+            .unwrap()
+            .spend(90.0);
+        duel.request(duel.hero, Command::Light);
+        duel.ticks(10);
+        assert!(duel.is_staggered(duel.foe));
+        assert_eq!(duel.get::<Health>(duel.foe).fraction(), 1.0);
+    }
+
+    #[test]
+    fn a_tapped_guard_parries_and_staggers_the_attacker() {
+        let mut duel = Duel::new();
+        duel.request(duel.hero, Command::Heavy);
+        duel.ticks(3);
+        // Pressed and released between two ticks.
+        duel.guard(duel.foe, true);
+        duel.guard(duel.foe, false);
+        duel.ticks(10);
+        assert!(duel.is_staggered(duel.hero));
+        assert_eq!(duel.get::<Health>(duel.foe).fraction(), 1.0);
+        assert_eq!(duel.get::<Stamina>(duel.foe).fraction(), 1.0);
+    }
+
+    #[test]
+    fn mashing_guard_does_not_reopen_the_parry_window() {
+        let mut duel = Duel::new();
+        for _ in 0..5 {
+            duel.guard(duel.foe, true);
+            duel.ticks(1);
+            duel.guard(duel.foe, false);
+            duel.ticks(1);
+        }
+        duel.request(duel.hero, Command::Light);
+        duel.ticks(3);
+        duel.guard(duel.foe, true);
+        duel.ticks(5);
+        assert!(!duel.is_staggered(duel.hero));
+        assert_eq!(duel.get::<Stamina>(duel.foe).fraction(), 0.8);
+    }
+
+    #[test]
+    fn bash_interrupts_a_wind_up_but_not_recovery() {
+        // The foe's heavy is in startup for 6 ticks and active for 2. The bash lands 3 ticks in.
+        for (head_start, interrupted) in [(1, true), (9, false)] {
+            let mut duel = Duel::new();
+            // Out of the foe's reach at first, so its own attack cannot land.
+            duel.app.world_mut().get_mut::<Facing>(duel.foe).unwrap().0 = Dir2::Y;
+            duel.intents_of(duel.foe).focus(Some(Dir2::Y));
+            duel.request(duel.foe, Command::Heavy);
+            duel.ticks(head_start);
+            duel.guard(duel.hero, true);
+            duel.request(duel.hero, Command::Light);
+            duel.ticks(5);
+            assert!(duel.get::<Health>(duel.foe).fraction() < 1.0);
+            assert_eq!(duel.is_staggered(duel.foe), interrupted, "{head_start}");
+        }
+    }
+
+    /// The foe swings its jab into the hero, who bashes 2 ticks later and is hit first.
+    #[test]
+    fn only_a_braced_bash_blocks_on_the_way_in() {
+        for braced in [false, true] {
+            let mut duel = Duel::new();
+            for (_, shield) in duel
+                .app
+                .world_mut()
+                .resource_mut::<Assets<Shield>>()
+                .iter_mut()
+            {
+                shield.braced = braced;
+            }
+            duel.request(duel.foe, Command::Light);
+            duel.ticks(2);
+            duel.guard(duel.hero, true);
+            duel.request(duel.hero, Command::Light);
+            duel.ticks(20);
+            let untouched = duel.get::<Health>(duel.hero).fraction() == 1.0;
+            assert_eq!(untouched, braced);
+            assert!(!braced || duel.get::<Health>(duel.foe).fraction() < 1.0);
+        }
+    }
+
+    /// Has the hero charge a foe standing `gap` metres away, in an arena of the given size, and
+    /// returns the share of health the foe lost and how far the hero got.
+    fn charge(gap: f32, arena: f32) -> (f32, f32) {
+        let mut duel = Duel::new();
+        for (_, shield) in duel
+            .app
+            .world_mut()
+            .resource_mut::<Assets<Shield>>()
+            .iter_mut()
+        {
+            *shield = ron::from_str(
+                "(
+                    guard: (half_arc: 60.0, cost: 2.0, speed: 0.5, break_stagger: 40),
+                    braced: true,
+                    bash: (
+                        startup: 3, active: 20, recovery: 10, dodge_from: 30,
+                        lunge_from: 3, lunge: 6.0, reach: 1.0, half_arc: 45.0, stamina: 10.0,
+                        impact: (damage: 50.0, poise: 1.0, hitstop: 2, knockback: 0.0,
+                            stagger: 25),
+                        momentum: Some((floor: 0.1, full_at: 6.0, interrupt_from: 3.0)),
+                    ),
+                )",
+            )
+            .unwrap();
+        }
+        *duel.app.world_mut().get_mut(duel.foe).unwrap() = Position::at(Vec2::new(gap, 0.0));
+        duel.app.insert_resource(Arena { radius: arena });
+        duel.guard(duel.hero, true);
+        duel.request(duel.hero, Command::Light);
+        duel.ticks(40);
+        (
+            1.0 - duel.get::<Health>(duel.foe).fraction(),
+            duel.get::<Position>(duel.hero).get().x,
+        )
+    }
+
+    #[test]
+    fn a_charge_hits_harder_the_further_it_has_run_and_stops_there() {
+        let (point_blank, shoved) = charge(1.2, 20.0);
+        let (middling, _) = charge(4.0, 20.0);
+        let (full, _) = charge(7.0, 20.0);
+        assert!(point_blank < 0.06, "{point_blank}");
+        assert!(shoved < 0.2, "{shoved}");
+        assert!(middling > 2.0 * point_blank && full > 1.5 * middling);
+        assert!(full > 0.4, "{full}");
+    }
+
+    #[test]
+    fn attacks_cost_stamina_and_need_enough_of_it() {
+        let mut duel = Duel::new();
+        duel.request(duel.hero, Command::Light);
+        duel.ticks(1);
+        assert_eq!(duel.get::<Stamina>(duel.hero).fraction(), 0.9);
+
+        let mut duel = Duel::new();
+        duel.app
+            .world_mut()
+            .get_mut::<Stamina>(duel.hero)
+            .unwrap()
+            .spend(95.0);
+        duel.request(duel.hero, Command::Light);
+        duel.ticks(2);
+        assert_eq!(duel.get::<ActionState>(duel.hero).action(), Action::Ready);
     }
 
     #[test]

@@ -3,6 +3,8 @@
     health: 220.0,
     poise: 30.0,
     poise_recovery: 180,
+    // Enough that its attack patterns never run dry.
+    stamina: (max: 100.0, recovery: 40.0, delay: 30),
     radius: 0.55,
     speed: 4.0,
     turn_speed: 420.0,

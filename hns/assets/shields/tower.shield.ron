@@ -1,0 +1,16 @@
+// Large shield: rewards positioning. Blocks cheaply and cannot parry, so rush to make an opening.
+#![enable(implicit_some)]
+(
+    guard: (half_arc: 85.0, cost: 0.7, speed: 0.35, break_stagger: 60),
+    // The bull rush. `impact` is for full power, which takes distance to build.
+    // Keeps blocking from the front until it ends, then leaves a long recovery.
+    braced: true,
+    bash: (
+        startup: 12, active: 32, recovery: 30, dodge_from: 62,
+        // Plants for the wind-up, then accelerates until it hits something.
+        lunge_from: 12, lunge: 6.0, reach: 1.2, half_arc: 50.0, stamina: 30.0,
+        impact: (damage: 24.0, poise: 45.0, hitstop: 12, knockback: 3.0, stagger: 70, interrupts: true),
+        // `floor` is the share delivered at point blank. The rest is metres actually travelled.
+        momentum: (floor: 0.1, full_at: 4.0, interrupt_from: 1.0),
+    ),
+)

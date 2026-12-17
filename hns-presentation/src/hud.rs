@@ -1,11 +1,12 @@
 use bevy::prelude::*;
-use hns_combat::{Faction, Health, Lock};
+use hns_combat::{Faction, Health, Lock, Stamina};
 
 use crate::body::BODY_HEIGHT;
 
 const CONTROLS: &str = "Move: left stick / WASD     Face: right stick / cursor     Lock on: R3 / middle click\n\
                         Light: R1 / J / left click     Heavy: R2 / K / right click     \
-                        Dodge: A or Cross / Space";
+                        Dodge: A or Cross / Space     Guard: L1 / Shift     Bash or rush: guard + light     \
+                        Shield: D-pad / 1, 2";
 
 const DOT_PIXELS: f32 = 10.0;
 /// Metres between the top of the target's head and the lock dot.
@@ -17,6 +18,13 @@ pub(crate) struct LockDot;
 
 #[derive(Component)]
 pub(crate) struct BarFor(Entity);
+
+/// What a bar measures.
+#[derive(Component)]
+pub(crate) enum Gauge {
+    Health,
+    Stamina,
+}
 
 #[derive(Component)]
 pub(crate) struct Fill;
@@ -94,50 +102,78 @@ pub(crate) fn place_lock_dot(
 
 pub(crate) fn add_bars(mut commands: Commands, fighters: Query<(Entity, &Faction), Added<Health>>) {
     for (entity, faction) in &fighters {
-        let (top, bottom, color) = match faction {
-            Faction::Foes => (px(24), auto(), Color::srgb(0.8, 0.2, 0.2)),
-            Faction::Heroes => (auto(), px(56), Color::srgb(0.25, 0.75, 0.4)),
-        };
-        commands.spawn((
-            BarFor(entity),
+        match faction {
+            Faction::Foes => {
+                let red = Color::srgb(0.8, 0.2, 0.2);
+                commands.spawn(bar(entity, Gauge::Health, (px(24), auto()), px(14), red));
+            }
+            Faction::Heroes => {
+                let green = Color::srgb(0.25, 0.75, 0.4);
+                let yellow = Color::srgb(0.9, 0.75, 0.25);
+                commands.spawn(bar(entity, Gauge::Health, (auto(), px(74)), px(14), green));
+                commands.spawn(bar(
+                    entity,
+                    Gauge::Stamina,
+                    (auto(), px(60)),
+                    px(10),
+                    yellow,
+                ));
+            }
+        }
+    }
+}
+
+fn bar(
+    owner: Entity,
+    gauge: Gauge,
+    (top, bottom): (Val, Val),
+    height: Val,
+    color: Color,
+) -> impl Bundle {
+    (
+        BarFor(owner),
+        gauge,
+        Node {
+            position_type: PositionType::Absolute,
+            top,
+            bottom,
+            left: percent(30),
+            width: percent(40),
+            height,
+            padding: UiRect::all(px(2)),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.7)),
+        children![(
+            Fill,
             Node {
-                position_type: PositionType::Absolute,
-                top,
-                bottom,
-                left: percent(30),
-                width: percent(40),
-                height: px(14),
-                padding: UiRect::all(px(2)),
+                width: percent(100),
+                height: percent(100),
                 ..default()
             },
-            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.7)),
-            children![(
-                Fill,
-                Node {
-                    width: percent(100),
-                    height: percent(100),
-                    ..default()
-                },
-                BackgroundColor(color),
-            )],
-        ));
-    }
+            BackgroundColor(color),
+        )],
+    )
 }
 
 pub(crate) fn update_bars(
     mut commands: Commands,
-    fighters: Query<&Health>,
-    bars: Query<(Entity, &BarFor, &Children)>,
+    fighters: Query<(&Health, &Stamina)>,
+    bars: Query<(Entity, &BarFor, &Gauge, &Children)>,
     mut fills: Query<&mut Node, With<Fill>>,
 ) {
-    for (bar, owner, children) in &bars {
-        let Ok(health) = fighters.get(owner.0) else {
+    for (bar, owner, gauge, children) in &bars {
+        let Ok((health, stamina)) = fighters.get(owner.0) else {
             commands.entity(bar).despawn();
             continue;
         };
+        let fraction = match gauge {
+            Gauge::Health => health.fraction(),
+            Gauge::Stamina => stamina.fraction(),
+        };
         for child in children {
             if let Ok(mut node) = fills.get_mut(*child) {
-                node.width = percent(health.fraction() * 100.0);
+                node.width = percent(fraction * 100.0);
             }
         }
     }

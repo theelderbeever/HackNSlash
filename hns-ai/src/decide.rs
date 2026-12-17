@@ -28,7 +28,7 @@ pub(crate) fn decide(
         intents.focus(Some(toward));
 
         if let Some(evasion) = temperament.evasion
-            && matches!(target_state.action(), Action::Attack { .. })
+            && target_state.is_attacking()
             && brain.should_evade(evasion, target, target_state.serial(), distance)
             && state.action() == Action::Ready
         {

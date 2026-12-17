@@ -19,7 +19,7 @@ pub(crate) enum LockRequest {
 
 /// What a fighter wants to do. The only way for player input or AI to affect combat.
 ///
-/// Movement and focus hold until changed. Commands and lock changes are kept until the next
+/// Movement, focus and guard hold until changed. Commands, guard presses and lock changes are kept until the next
 /// simulation tick takes them, so a press between ticks is never lost.
 ///
 /// ```
@@ -38,6 +38,8 @@ pub struct Intents {
     focus: Option<Dir2>,
     command: Option<Command>,
     lock: Option<LockRequest>,
+    guard: bool,
+    guard_pressed: bool,
 }
 
 impl Intents {
@@ -47,6 +49,8 @@ impl Intents {
             focus: None,
             command: None,
             lock: None,
+            guard: false,
+            guard_pressed: false,
         }
     }
 
@@ -64,6 +68,13 @@ impl Intents {
     /// Asks for a command, replacing any that has not been taken yet.
     pub fn request(&mut self, command: Command) {
         self.command = Some(command);
+    }
+
+    /// Raises or lowers the guard. Raising it is also what times a parry, so a quick tap counts
+    /// even if it ends before the next tick.
+    pub fn guard(&mut self, held: bool) {
+        self.guard_pressed |= held && !self.guard;
+        self.guard = held;
     }
 
     /// Locks on to the enemy closest to the way the fighter faces, or releases the current lock.
@@ -97,6 +108,14 @@ impl Intents {
         } else {
             lock.direction()
         }
+    }
+
+    pub(crate) fn is_guarding(&self) -> bool {
+        self.guard
+    }
+
+    pub(crate) fn take_guard_press(&mut self) -> bool {
+        std::mem::take(&mut self.guard_pressed)
     }
 
     pub(crate) fn take_lock_request(&mut self) -> Option<LockRequest> {

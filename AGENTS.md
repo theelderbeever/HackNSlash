@@ -53,14 +53,14 @@ Crate boundaries should be based on domain as well as compilation boundaries.
 - `hns-core` defines the core functionality that is expected to be used throughout other crates. Bottom of the tree.
 - `hns-combat` defines the combat rules shared by every fighter. Depends only on `hns-core`
   within the workspace.
+- `hns-player` turns controller and keyboard input into fighter intents, and owns the camera.
+- `hns-ai` handles NPC perception and decisions, and emits fighter intents. Stealth detection lives here.
+- `hns-presentation` handles animation, effects and audio. It reads simulation state and never changes it.
 
 Planned crates. Create each one when its first feature is built, with its own `AGENTS.md` if it has
 rules that apply only there:
 
-- `hns-player` turns controller and keyboard input into fighter intents, and owns the camera.
-- `hns-ai` handles NPC perception and decisions, and emits fighter intents. Stealth detection lives here.
 - `hns-items` defines weapon sets, armor and how they modify a fighter.
-- `hns-presentation` handles animation, effects and audio. It reads simulation state and never changes it.
 
 `hns-player`, `hns-ai`, `hns-items` and `hns-presentation` may depend on `hns-combat`, but not on each other.
 

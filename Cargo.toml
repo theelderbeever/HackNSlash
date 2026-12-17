@@ -1,3 +1,36 @@
 [workspace]
 resolver = "3"
-members = ["hns", "hns-combat", "hns-core"]
+members = [
+  "hns",
+  "hns-ai",
+  "hns-combat",
+  "hns-core",
+  "hns-player",
+  "hns-presentation"
+]
+
+[workspace.dependencies]
+# Workspace
+hns-ai = { path = "hns-ai" }
+hns-combat = { path = "hns-combat" }
+hns-core = { path = "hns-core" }
+hns-player = { path = "hns-player" }
+hns-presentation = { path = "hns-presentation" }
+
+# Engine, pinned exactly: upgrades are deliberate, separate changes
+bevy = { version = "=0.20.1", default-features = false }
+
+# Everything else
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+figment = { version = "0.10.19", features = ["env", "toml"] }
+ron = "0.12.3"
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"
+
+[profile.dev]
+opt-level = 1
+
+# Bevy is unusably slow unoptimized; keep our own crates quick to compile.
+[profile.dev.package."*"]
+opt-level = 3

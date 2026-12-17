@@ -1,0 +1,196 @@
+use bevy::{input::mouse::AccumulatedMouseMotion, prelude::*, window::PrimaryWindow};
+use hns_combat::{Command, Facing, Intents, Position};
+
+use crate::{
+    IsometricCamera,
+    camera::{ground_point, to_ground},
+};
+
+/// Stick travel ignored around the centre.
+const STICK_DEADZONE: f32 = 0.2;
+
+/// Puts a fighter under the local player's control.
+#[derive(Component, Debug)]
+pub struct PlayerControlled;
+
+const PAD: [(GamepadButton, Command); 3] = [
+    (GamepadButton::RightTrigger, Command::Light),
+    (GamepadButton::RightTrigger2, Command::Heavy),
+    (GamepadButton::South, Command::Dodge),
+];
+const KEYS: [(KeyCode, Command); 3] = [
+    (KeyCode::KeyJ, Command::Light),
+    (KeyCode::KeyK, Command::Heavy),
+    (KeyCode::Space, Command::Dodge),
+];
+const MOUSE: [(MouseButton, Command); 2] = [
+    (MouseButton::Left, Command::Light),
+    (MouseButton::Right, Command::Heavy),
+];
+const MOVEMENT: [(KeyCode, Vec2); 4] = [
+    (KeyCode::KeyW, Vec2::Y),
+    (KeyCode::KeyS, Vec2::NEG_Y),
+    (KeyCode::KeyA, Vec2::NEG_X),
+    (KeyCode::KeyD, Vec2::X),
+];
+
+/// The device in use. Only one steers at a time, so a resting mouse cannot fight the right stick.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Device {
+    Gamepad,
+    KeyboardAndMouse,
+}
+
+fn tilted(stick: Vec2) -> Option<Vec2> {
+    (stick.length() > STICK_DEADZONE).then_some(stick)
+}
+
+/// Switches to whichever device was touched last.
+pub(crate) fn detect_device(
+    mut device: ResMut<Device>,
+    gamepads: Query<&Gamepad>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    motion: Res<AccumulatedMouseMotion>,
+) {
+    let pad_used = gamepads.iter().any(|pad| {
+        tilted(pad.left_stick()).is_some()
+            || tilted(pad.right_stick()).is_some()
+            || pad.get_just_pressed().next().is_some()
+    });
+    let desk_used = keys.get_just_pressed().next().is_some()
+        || mouse.get_just_pressed().next().is_some()
+        || motion.delta != Vec2::ZERO;
+    let used = match (pad_used, desk_used) {
+        (true, _) => Device::Gamepad,
+        (false, true) => Device::KeyboardAndMouse,
+        (false, false) => return,
+    };
+    device.set_if_neq(used);
+}
+
+/// Runs every frame before the fixed loop, so presses between ticks still reach the simulation.
+pub(crate) fn read(
+    device: Res<Device>,
+    gamepads: Query<&Gamepad>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    cameras: Query<(&Camera, &GlobalTransform), With<IsometricCamera>>,
+    mut players: Query<(&mut Intents, &Position, &Facing), With<PlayerControlled>>,
+) {
+    let movement = match *device {
+        Device::Gamepad => gamepads
+            .iter()
+            .find_map(|pad| tilted(pad.left_stick()))
+            .unwrap_or(Vec2::ZERO),
+        Device::KeyboardAndMouse => MOVEMENT
+            .iter()
+            .filter(|(key, _)| keys.pressed(*key))
+            .map(|(_, direction)| direction)
+            .sum::<Vec2>()
+            .normalize_or_zero(),
+    };
+
+    let pressed = |command: Command| {
+        PAD.iter().any(|(button, bound)| {
+            *bound == command && gamepads.iter().any(|pad| pad.just_pressed(*button))
+        }) || KEYS
+            .iter()
+            .any(|(key, bound)| *bound == command && keys.just_pressed(*key))
+            || MOUSE
+                .iter()
+                .any(|(button, bound)| *bound == command && mouse.just_pressed(*button))
+    };
+    let command = [Command::Dodge, Command::Heavy, Command::Light]
+        .into_iter()
+        .find(|command| pressed(*command));
+
+    let stick = gamepads.iter().find_map(|pad| tilted(pad.right_stick()));
+    let cursor = || {
+        let cursor = windows.single().ok()?.cursor_position()?;
+        let (camera, transform) = cameras.single().ok()?;
+        ground_point(camera.viewport_to_world(transform, cursor).ok()?)
+    };
+
+    for (mut intents, position, facing) in &mut players {
+        let look = match *device {
+            Device::Gamepad => stick.map(to_ground),
+            Device::KeyboardAndMouse => cursor().map(|point| point - position.get()),
+        };
+        // With nothing to look at, hold the current facing instead of turning with movement.
+        let focus = look.and_then(|look| Dir2::new(look).ok());
+        intents.focus(Some(focus.unwrap_or(facing.0)));
+        intents.steer(to_ground(movement));
+        if let Some(command) = command {
+            intents.request(command);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A player facing `Dir2::X`, with one gamepad connected.
+    fn app() -> App {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .insert_resource(Device::KeyboardAndMouse)
+            .add_systems(Update, (detect_device, read).chain());
+        app.world_mut().spawn(Gamepad::default());
+        app.world_mut().spawn((
+            PlayerControlled,
+            Intents::none(),
+            Position::at(Vec2::ZERO),
+            Facing(Dir2::X),
+        ));
+        app
+    }
+
+    fn tilt(app: &mut App, axis: GamepadAxis, value: f32) {
+        let mut pads = app.world_mut().query::<&mut Gamepad>();
+        let mut pad = pads.single_mut(app.world_mut()).unwrap();
+        pad.analog_mut().set(axis, value);
+    }
+
+    fn intents(app: &mut App) -> Intents {
+        app.update();
+        let mut intents = app.world_mut().query::<&Intents>();
+        intents.single(app.world()).unwrap().clone()
+    }
+
+    #[test]
+    fn left_stick_moves_without_turning() {
+        let mut app = app();
+        tilt(&mut app, GamepadAxis::LeftStickY, 1.0);
+        let intents = intents(&mut app);
+        assert!(intents.movement().distance(to_ground(Vec2::Y)) < 1e-5);
+        assert_eq!(intents.heading(), Some(Dir2::X));
+    }
+
+    #[test]
+    fn right_stick_turns_without_moving() {
+        let mut app = app();
+        tilt(&mut app, GamepadAxis::RightStickX, 1.0);
+        let intents = intents(&mut app);
+        assert_eq!(intents.movement(), Vec2::ZERO);
+        assert!(intents.heading().unwrap().dot(to_ground(Vec2::X)) > 0.999);
+    }
+
+    #[test]
+    fn the_last_device_touched_takes_over() {
+        let mut app = app();
+        tilt(&mut app, GamepadAxis::LeftStickX, 1.0);
+        app.update();
+        assert_eq!(*app.world().resource::<Device>(), Device::Gamepad);
+        tilt(&mut app, GamepadAxis::LeftStickX, 0.0);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyW);
+        app.update();
+        assert_eq!(*app.world().resource::<Device>(), Device::KeyboardAndMouse);
+    }
+}

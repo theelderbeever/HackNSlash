@@ -1,0 +1,13 @@
+// Patterns repeat in order. A missed or finished pattern leaves `rest` ticks to punish.
+#![enable(implicit_some)]
+(
+    engage_range: 3.0,
+    rest: 50,
+    circle_speed: 0.35,
+    patterns: [
+        [Light, Light],
+        [Heavy],
+        [Light, Light, Heavy],
+    ],
+    evasion: (every: 4, range: 3.2),
+)

@@ -1,0 +1,17 @@
+# Built-in settings. Override any of them with `--config <file>` or an environment variable such
+# as `HNS_WINDOW__WIDTH=1920`. Combat tuning lives in `assets/` and reloads while the game runs.
+
+[window]
+width = 1280
+height = 720
+
+[camera]
+view_height = 14.0
+follow_rate = 8.0
+shake = 0.015
+shake_decay = 14.0
+
+[duel]
+arena_radius = 12.0
+separation = 7.0
+rematch_seconds = 2.5

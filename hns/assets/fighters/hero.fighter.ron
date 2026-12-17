@@ -1,0 +1,13 @@
+// Durations are simulation ticks: 60 ticks is one second.
+(
+    health: 100.0,
+    poise: 10.0,
+    poise_recovery: 60,
+    radius: 0.45,
+    speed: 6.5,
+    turn_speed: 1080.0,
+    buffer: 12,
+    // Narrow, because the player aims directly. Widen it for more help landing hits.
+    aim: (range: 4.0, half_arc: 35.0),
+    dodge: (distance: 3.6, travel: 14, recovery: 5, invulnerable: (1, 12)),
+)

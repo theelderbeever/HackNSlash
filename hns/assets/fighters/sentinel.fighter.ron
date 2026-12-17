@@ -1,0 +1,12 @@
+// Takes three light hits or one heavy to stagger. Raise `poise` to make it harder to interrupt.
+(
+    health: 220.0,
+    poise: 30.0,
+    poise_recovery: 90,
+    radius: 0.55,
+    speed: 4.0,
+    turn_speed: 420.0,
+    buffer: 12,
+    aim: (range: 4.0, half_arc: 45.0),
+    dodge: (distance: 3.2, travel: 16, recovery: 10, invulnerable: (2, 12)),
+)

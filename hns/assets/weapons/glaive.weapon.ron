@@ -1,0 +1,25 @@
+// Slower than the sword on purpose. `startup` is the time the player has to read each attack.
+#![enable(implicit_some)]
+(
+    light: "sweep",
+    heavy: "overhead",
+    moves: {
+        "sweep": (
+            startup: 26, active: 5, recovery: 28, dodge_from: 45,
+            chain: (window: (36, 59), light: "return", heavy: "overhead"),
+            reach: 2.6, half_arc: 70.0, lunge: 0.9,
+            impact: (damage: 10.0, poise: 12.0, hitstop: 5, knockback: 1.0, stagger: 24),
+        ),
+        "return": (
+            startup: 20, active: 5, recovery: 32, dodge_from: 42,
+            chain: (window: (30, 57), heavy: "overhead"),
+            reach: 2.6, half_arc: 70.0, lunge: 0.9,
+            impact: (damage: 10.0, poise: 12.0, hitstop: 5, knockback: 1.0, stagger: 24),
+        ),
+        "overhead": (
+            startup: 40, active: 5, recovery: 46, dodge_from: 80,
+            reach: 3.0, half_arc: 25.0, lunge: 1.5,
+            impact: (damage: 24.0, poise: 30.0, hitstop: 10, knockback: 2.6, stagger: 44),
+        ),
+    },
+)

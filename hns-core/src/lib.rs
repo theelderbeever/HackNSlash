@@ -1,14 +1,5 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Functionality shared by every other crate.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+mod ron_asset;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use ron_asset::{RonAsset, RonAssetError, RonAssetPlugin};

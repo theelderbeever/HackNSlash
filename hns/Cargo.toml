@@ -4,3 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+anyhow.workspace = true
+bevy = { workspace = true, features = ["default", "file_watcher"] }
+clap.workspace = true
+figment.workspace = true
+hns-ai.workspace = true
+hns-combat.workspace = true
+hns-core.workspace = true
+hns-player.workspace = true
+hns-presentation.workspace = true
+serde.workspace = true

@@ -1,9 +1,19 @@
 use bevy::prelude::*;
-use hns_combat::{Faction, Health};
+use hns_combat::{Faction, Health, Lock};
 
-const CONTROLS: &str = "Move: left stick / WASD     Face: right stick / cursor\n\
+use crate::body::BODY_HEIGHT;
+
+const CONTROLS: &str = "Move: left stick / WASD     Face: right stick / cursor     Lock on: R3 / middle click\n\
                         Light: R1 / J / left click     Heavy: R2 / K / right click     \
                         Dodge: A or Cross / Space";
+
+const DOT_PIXELS: f32 = 10.0;
+/// Metres between the top of the target's head and the lock dot.
+const DOT_CLEARANCE: f32 = 0.35;
+
+/// Marks the enemy the hero is locked on to.
+#[derive(Component)]
+pub(crate) struct LockDot;
 
 #[derive(Component)]
 pub(crate) struct BarFor(Entity);
@@ -30,6 +40,56 @@ pub(crate) fn spawn_controls(mut commands: Commands) {
             TextColor(Color::srgb(0.7, 0.72, 0.76)),
         )],
     ));
+}
+
+pub(crate) fn spawn_lock_dot(mut commands: Commands) {
+    commands.spawn((
+        LockDot,
+        Node {
+            position_type: PositionType::Absolute,
+            display: Display::None,
+            width: px(DOT_PIXELS),
+            height: px(DOT_PIXELS),
+            border_radius: BorderRadius::MAX,
+            ..default()
+        },
+        BackgroundColor(Color::srgb(1.0, 0.1, 0.1)),
+    ));
+}
+
+/// Drawn as UI so nothing in the arena can hide it.
+pub(crate) fn place_lock_dot(
+    lockers: Query<(&Lock, &Faction)>,
+    bodies: Query<&Transform, With<Health>>,
+    cameras: Query<(&Camera, &Transform), With<Camera3d>>,
+    mut dots: Query<&mut Node, With<LockDot>>,
+) {
+    let target = lockers
+        .iter()
+        .filter(|(_, faction)| **faction == Faction::Heroes)
+        .find_map(|(lock, _)| lock.target());
+    let spot = target.and_then(|target| {
+        let ground = bodies.get(target).ok()?.translation.with_y(0.0);
+        let (camera, transform) = cameras.single().ok()?;
+        // The camera has no parent, and its `GlobalTransform` is still last frame's.
+        camera
+            .world_to_viewport(
+                &GlobalTransform::from(*transform),
+                ground + Vec3::Y * (BODY_HEIGHT + DOT_CLEARANCE),
+            )
+            .ok()
+    });
+    for mut node in &mut dots {
+        match spot {
+            Some(spot) => {
+                node.display = Display::Flex;
+                node.left = px(spot.x - DOT_PIXELS / 2.0);
+                node.top = px(spot.y - DOT_PIXELS / 2.0);
+            }
+            None if node.display != Display::None => node.display = Display::None,
+            None => {}
+        }
+    }
 }
 
 pub(crate) fn add_bars(mut commands: Commands, fighters: Query<(Entity, &Faction), Added<Health>>) {

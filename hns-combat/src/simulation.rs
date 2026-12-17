@@ -3,7 +3,8 @@ use hns_core::RonAssetPlugin;
 
 use crate::{
     Action, ActionState, Facing, Faction, Fighter, FighterProfile, Health, Hitstop, Impact,
-    Intents, Phase, Poise, Position, Strike, Weapon, action::Accepted, intent::CommandBuffer,
+    Intents, Lock, Phase, Poise, Position, Strike, Weapon, action::Accepted, intent::CommandBuffer,
+    lock::update_locks,
 };
 
 /// Every duration in combat data counts these ticks, so changing it rescales all timings.
@@ -48,6 +49,7 @@ impl Plugin for CombatPlugin {
             FixedUpdate,
             (
                 admit_fighters,
+                update_locks,
                 advance_actions,
                 move_fighters,
                 separate_bodies,
@@ -107,6 +109,7 @@ struct Actor {
     faction: &'static Faction,
     position: &'static Position,
     hitstop: &'static Hitstop,
+    lock: &'static Lock,
     facing: &'static mut Facing,
     intents: &'static mut Intents,
     buffer: &'static mut CommandBuffer,
@@ -155,9 +158,11 @@ fn advance_actions(
             .and_then(|command| actor.state.accept(command, weapon));
         match accepted {
             Some(Accepted::Attack(id)) => {
-                let wanted = actor.intents.heading().unwrap_or(actor.facing.0);
-                let origin = actor.position.get();
-                actor.facing.0 = aim(profile, *actor.faction, origin, wanted, &targets);
+                actor.facing.0 = actor.intents.tracked(actor.lock).unwrap_or_else(|| {
+                    let wanted = actor.intents.heading().unwrap_or(actor.facing.0);
+                    let origin = actor.position.get();
+                    aim(profile, *actor.faction, origin, wanted, &targets)
+                });
                 actor.state.begin(Action::Attack { id, tick: 0 });
                 actor.buffer.clear();
             }
@@ -197,6 +202,7 @@ fn aim(
 struct Mover {
     fighter: &'static Fighter,
     intents: &'static Intents,
+    lock: &'static Lock,
     state: &'static ActionState,
     hitstop: &'static Hitstop,
     position: &'static mut Position,
@@ -224,7 +230,8 @@ fn move_fighters(
 
         let step = match mover.state.action() {
             Action::Ready => {
-                if let Some(heading) = mover.intents.heading() {
+                let tracked = mover.intents.tracked(mover.lock);
+                if let Some(heading) = tracked.or_else(|| mover.intents.heading()) {
                     let max_turn = profile.turn_speed.get().to_radians() * tick_seconds;
                     mover.facing.turn_toward(heading, max_turn);
                 }
@@ -457,6 +464,107 @@ mod tests {
         fn get<C: Component>(&self, fighter: Entity) -> &C {
             self.app.world().get(fighter).unwrap()
         }
+    }
+
+    impl Duel {
+        /// Adds another foe by copying the first one's assets.
+        fn add_foe(&mut self, at: Vec2) -> Entity {
+            let fighter = self.get::<Fighter>(self.foe);
+            let fighter = Fighter {
+                profile: fighter.profile.clone(),
+                weapon: fighter.weapon.clone(),
+            };
+            let foe = self
+                .app
+                .world_mut()
+                .spawn((fighter, Faction::Foes, Position::at(at), Facing(Dir2::X)))
+                .id();
+            self.ticks(1);
+            foe
+        }
+
+        fn intents(&mut self) -> Mut<'_, Intents> {
+            self.app.world_mut().get_mut(self.hero).unwrap()
+        }
+
+        fn locked(&self) -> Option<Entity> {
+            self.get::<Lock>(self.hero).target()
+        }
+
+        fn faces(&self, direction: Vec2) -> bool {
+            self.get::<Facing>(self.hero).0.dot(direction) > 0.99
+        }
+    }
+
+    #[test]
+    fn lock_tracks_its_target_and_toggles_off() {
+        let mut duel = Duel::new();
+        duel.intents().toggle_lock();
+        duel.ticks(1);
+        assert_eq!(duel.locked(), Some(duel.foe));
+
+        *duel.app.world_mut().get_mut(duel.foe).unwrap() = Position::at(Vec2::new(0.0, 4.0));
+        // Movement must not turn a locked fighter.
+        duel.intents().steer(Vec2::NEG_X * 0.01);
+        duel.ticks(30);
+        assert!(duel.faces(Vec2::Y));
+
+        duel.intents().toggle_lock();
+        duel.ticks(1);
+        assert_eq!(duel.locked(), None);
+    }
+
+    #[test]
+    fn attacks_go_to_the_locked_enemy_unless_focus_overrides_it() {
+        for (focus, expected) in [(None, Vec2::X), (Some(Dir2::Y), Vec2::Y)] {
+            let mut duel = Duel::new();
+            duel.add_foe(Vec2::new(0.0, 1.2));
+            duel.intents().toggle_lock();
+            duel.ticks(1);
+            assert_eq!(duel.locked(), Some(duel.foe));
+            duel.intents().focus(focus);
+            duel.request(duel.hero, Command::Light);
+            duel.ticks(1);
+            assert!(duel.faces(expected), "{focus:?}");
+        }
+    }
+
+    #[test]
+    fn retarget_moves_the_lock_only_to_an_enemy_in_that_direction() {
+        let mut duel = Duel::new();
+        let other = duel.add_foe(Vec2::new(0.0, 5.0));
+        // Without a lock there is nothing to move.
+        duel.intents().retarget(Dir2::Y);
+        duel.ticks(1);
+        assert_eq!(duel.locked(), None);
+
+        duel.intents().toggle_lock();
+        duel.ticks(1);
+        duel.intents().retarget(Dir2::NEG_X);
+        duel.ticks(1);
+        assert_eq!(duel.locked(), Some(duel.foe));
+        duel.intents().retarget(Dir2::Y);
+        duel.ticks(1);
+        assert_eq!(duel.locked(), Some(other));
+    }
+
+    #[test]
+    fn lock_passes_on_at_death_but_drops_out_of_range() {
+        let mut duel = Duel::new();
+        let other = duel.add_foe(Vec2::new(0.0, 5.0));
+        duel.intents().toggle_lock();
+        duel.ticks(1);
+        duel.app
+            .world_mut()
+            .get_mut::<ActionState>(duel.foe)
+            .unwrap()
+            .begin(Action::Dead);
+        duel.ticks(1);
+        assert_eq!(duel.locked(), Some(other));
+
+        *duel.app.world_mut().get_mut(other).unwrap() = Position::at(Vec2::new(0.0, 15.0));
+        duel.ticks(1);
+        assert_eq!(duel.locked(), None);
     }
 
     #[test]

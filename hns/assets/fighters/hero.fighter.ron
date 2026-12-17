@@ -9,5 +9,7 @@
     buffer: 12,
     // Narrow, because the player aims directly. Widen it for more help landing hits.
     aim: (range: 4.0, half_arc: 35.0),
+    // Attacks go to the locked enemy whatever `aim` says.
+    lock_range: 12.0,
     dodge: (distance: 3.6, travel: 14, recovery: 5, invulnerable: (1, 12)),
 )

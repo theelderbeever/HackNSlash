@@ -7,6 +7,7 @@
 mod action;
 mod fighter;
 mod intent;
+mod lock;
 mod quantity;
 mod simulation;
 mod strike;
@@ -18,6 +19,7 @@ pub use fighter::{
     ProfileError,
 };
 pub use intent::{Command, Intents};
+pub use lock::Lock;
 pub use quantity::{HalfArc, Length, QuantityError, Window};
 pub use simulation::{Arena, CombatPlugin, CombatSystems, HitLanded, SIMULATION_HZ};
 pub use strike::Strike;

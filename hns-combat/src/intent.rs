@@ -1,6 +1,8 @@
 use bevy::prelude::*;
 use serde::Deserialize;
 
+use crate::Lock;
+
 /// A discrete thing a fighter can ask to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum Command {
@@ -9,10 +11,16 @@ pub enum Command {
     Dodge,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum LockRequest {
+    Toggle,
+    Retarget(Dir2),
+}
+
 /// What a fighter wants to do. The only way for player input or AI to affect combat.
 ///
-/// Movement and focus hold until changed. A command is kept until the next simulation tick takes
-/// it, so a press between ticks is never lost.
+/// Movement and focus hold until changed. Commands and lock changes are kept until the next
+/// simulation tick takes them, so a press between ticks is never lost.
 ///
 /// ```
 /// use bevy::math::Vec2;
@@ -29,6 +37,7 @@ pub struct Intents {
     movement: Vec2,
     focus: Option<Dir2>,
     command: Option<Command>,
+    lock: Option<LockRequest>,
 }
 
 impl Intents {
@@ -37,6 +46,7 @@ impl Intents {
             movement: Vec2::ZERO,
             focus: None,
             command: None,
+            lock: None,
         }
     }
 
@@ -45,7 +55,8 @@ impl Intents {
         self.movement = movement.clamp_length_max(1.0);
     }
 
-    /// Keeps the fighter facing one way while it moves another. `None` faces the movement.
+    /// Keeps the fighter facing one way while it moves another. `None` faces the
+    /// [`Lock`] target, or the movement without one.
     pub fn focus(&mut self, direction: Option<Dir2>) {
         self.focus = direction;
     }
@@ -55,13 +66,41 @@ impl Intents {
         self.command = Some(command);
     }
 
+    /// Locks on to the enemy closest to the way the fighter faces, or releases the current lock.
+    pub fn toggle_lock(&mut self) {
+        self.lock = Some(LockRequest::Toggle);
+    }
+
+    /// Moves an existing lock to the enemy in `direction`. Keeps the current one if there is none.
+    pub fn retarget(&mut self, direction: Dir2) {
+        // A toggle the simulation has not seen yet matters more.
+        self.lock.get_or_insert(LockRequest::Retarget(direction));
+    }
+
     pub fn movement(&self) -> Vec2 {
         self.movement
     }
 
-    /// The direction the fighter wants to face, if it has a preference.
+    /// The direction the fighter wants to face, if it has a preference. Ignores any lock.
     pub fn heading(&self) -> Option<Dir2> {
         self.focus.or_else(|| Dir2::new(self.movement).ok())
+    }
+
+    pub(crate) fn is_focused(&self) -> bool {
+        self.focus.is_some()
+    }
+
+    /// The direction of the lock target, unless an explicit focus overrides it.
+    pub(crate) fn tracked(&self, lock: &Lock) -> Option<Dir2> {
+        if self.is_focused() {
+            None
+        } else {
+            lock.direction()
+        }
+    }
+
+    pub(crate) fn take_lock_request(&mut self) -> Option<LockRequest> {
+        self.lock.take()
     }
 
     pub(crate) fn take_command(&mut self) -> Option<Command> {

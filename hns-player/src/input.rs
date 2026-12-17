@@ -1,5 +1,5 @@
 use bevy::{input::mouse::AccumulatedMouseMotion, prelude::*, window::PrimaryWindow};
-use hns_combat::{Command, Facing, Intents, Position};
+use hns_combat::{Command, Facing, Intents, Lock, Position};
 
 use crate::{
     IsometricCamera,
@@ -8,6 +8,11 @@ use crate::{
 
 /// Stick travel ignored around the centre.
 const STICK_DEADZONE: f32 = 0.2;
+
+/// Right stick travel that aims away from a lock. High enough that clicking the stick does not.
+const OVERRIDE_TILT: f32 = 0.5;
+const PAD_LOCK: GamepadButton = GamepadButton::RightThumb;
+const MOUSE_LOCK: MouseButton = MouseButton::Middle;
 
 /// Puts a fighter under the local player's control.
 #[derive(Component, Debug)]
@@ -104,7 +109,8 @@ pub(crate) fn read(
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<IsometricCamera>>,
-    mut players: Query<(&mut Intents, &Position, &Facing), With<PlayerControlled>>,
+    mut players: Query<(&mut Intents, &Position, &Facing, &Lock), With<PlayerControlled>>,
+    mut overriding: Local<Option<Dir2>>,
 ) {
     let movement = match *device {
         Device::Gamepad => gamepads
@@ -133,6 +139,9 @@ pub(crate) fn read(
         .into_iter()
         .find(|command| pressed(*command));
 
+    let toggle_lock =
+        mouse.just_pressed(MOUSE_LOCK) || gamepads.iter().any(|pad| pad.just_pressed(PAD_LOCK));
+
     let stick = gamepads.iter().find_map(|pad| tilted(pad.right_stick()));
     let cursor = || {
         let cursor = windows.single().ok()?.cursor_position()?;
@@ -140,14 +149,34 @@ pub(crate) fn read(
         ground_point(camera.viewport_to_world(transform, cursor).ok()?)
     };
 
-    for (mut intents, position, facing) in &mut players {
+    for (mut intents, position, facing, lock) in &mut players {
+        let locked = lock.target().is_some();
         let look = match *device {
-            Device::Gamepad => stick.map(to_ground),
+            Device::Gamepad => stick
+                .filter(|stick| !locked || stick.length() > OVERRIDE_TILT)
+                .map(to_ground),
+            // The cursor always points somewhere, so it cannot signal an override.
+            Device::KeyboardAndMouse if locked => None,
             Device::KeyboardAndMouse => cursor().map(|point| point - position.get()),
         };
-        // With nothing to look at, hold the current facing instead of turning with movement.
         let focus = look.and_then(|look| Dir2::new(look).ok());
-        intents.focus(Some(focus.unwrap_or(facing.0)));
+        if locked {
+            // No focus leaves the fighter tracking its target.
+            intents.focus(focus);
+            if focus.is_none()
+                && let Some(direction) = *overriding
+            {
+                intents.retarget(direction);
+            }
+            *overriding = focus;
+        } else {
+            // With nothing to look at, hold the current facing instead of turning with movement.
+            intents.focus(Some(focus.unwrap_or(facing.0)));
+            *overriding = None;
+        }
+        if toggle_lock {
+            intents.toggle_lock();
+        }
         intents.steer(to_ground(movement));
         if let Some(command) = command {
             intents.request(command);
@@ -157,6 +186,8 @@ pub(crate) fn read(
 
 #[cfg(test)]
 mod tests {
+    use hns_combat::{Arena, CombatPlugin, Faction, Fighter, FighterProfile};
+
     use super::*;
 
     /// A player facing `Dir2::X`, with one gamepad connected.
@@ -176,6 +207,10 @@ mod tests {
             Intents::none(),
             Position::at(Vec2::ZERO),
             Facing(Dir2::X),
+            Fighter {
+                profile: Handle::default(),
+                weapon: Handle::default(),
+            },
         ));
         app
     }
@@ -226,6 +261,82 @@ mod tests {
         // Resting, half pulled, pulled, held, released, pulled again.
         let presses = [-1.0, 0.0, 1.0, 1.0, -1.0, 1.0].map(&mut pull);
         assert_eq!(presses, [false, false, true, false, false, true]);
+    }
+
+    /// A hero at the origin facing a foe, run by the real simulation.
+    fn duel() -> (App, Entity, [Entity; 2]) {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), CombatPlugin))
+            .insert_resource(Arena { radius: 20.0 })
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .insert_resource(Device::Gamepad)
+            .add_systems(PreUpdate, read);
+        app.world_mut().spawn(Gamepad::default());
+        let profile = ron::from_str::<FighterProfile>(include_str!(
+            "../../hns/assets/fighters/hero.fighter.ron"
+        ));
+        let profile = app
+            .world_mut()
+            .resource_mut::<Assets<FighterProfile>>()
+            .add(profile.unwrap());
+        let mut spawn = |faction, at| {
+            let fighter = Fighter {
+                profile: profile.clone(),
+                weapon: Handle::default(),
+            };
+            app.world_mut()
+                .spawn((fighter, faction, Position::at(at), Facing(Dir2::X)))
+                .id()
+        };
+        let hero = spawn(Faction::Heroes, Vec2::ZERO);
+        let foes = [Vec2::X * 5.0, to_ground(Vec2::Y) * 5.0].map(|at| spawn(Faction::Foes, at));
+        app.world_mut().entity_mut(hero).insert(PlayerControlled);
+        step(&mut app);
+        (app, hero, foes)
+    }
+
+    /// One frame followed by one simulation tick.
+    fn step(app: &mut App) {
+        app.world_mut().run_schedule(PreUpdate);
+        app.world_mut().run_schedule(FixedUpdate);
+        let mut pads = app.world_mut().query::<&mut Gamepad>();
+        let mut pad = pads.single_mut(app.world_mut()).unwrap();
+        pad.digital_mut().reset_all();
+    }
+
+    fn click_stick(app: &mut App) {
+        let mut pads = app.world_mut().query::<&mut Gamepad>();
+        let mut pad = pads.single_mut(app.world_mut()).unwrap();
+        pad.digital_mut().press(PAD_LOCK);
+    }
+
+    #[test]
+    fn stick_click_locks_and_a_held_stick_moves_the_lock_on_release() {
+        let (mut app, hero, [ahead, other]) = duel();
+        let target = |app: &App| app.world().get::<Lock>(hero).unwrap().target();
+        click_stick(&mut app);
+        step(&mut app);
+        assert_eq!(target(&app), Some(ahead));
+
+        // Too slight to count as aiming away.
+        tilt(&mut app, GamepadAxis::RightStickY, 0.3);
+        step(&mut app);
+        tilt(&mut app, GamepadAxis::RightStickY, 0.0);
+        step(&mut app);
+        assert_eq!(target(&app), Some(ahead));
+
+        tilt(&mut app, GamepadAxis::RightStickY, 1.0);
+        step(&mut app);
+        assert_eq!(target(&app), Some(ahead));
+        tilt(&mut app, GamepadAxis::RightStickY, 0.0);
+        step(&mut app);
+        assert_eq!(target(&app), Some(other));
+
+        click_stick(&mut app);
+        step(&mut app);
+        assert_eq!(target(&app), None);
     }
 
     #[test]

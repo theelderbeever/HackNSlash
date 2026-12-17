@@ -4,7 +4,7 @@ use hns_combat::{
     Position, Weapon,
 };
 
-const BODY_HEIGHT: f32 = 1.8;
+pub(crate) const BODY_HEIGHT: f32 = 1.8;
 const WEAPON_HEIGHT: f32 = 1.0;
 /// Where the weapon rests, as an angle from straight ahead.
 const REST_ANGLE: f32 = -0.9;

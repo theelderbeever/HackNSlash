@@ -4,7 +4,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::{
-    ActionState, HalfArc, Intents, Length, Weapon, Window, intent::CommandBuffer,
+    ActionState, HalfArc, Intents, Length, Lock, Weapon, Window, intent::CommandBuffer,
     simulation::Knockback,
 };
 
@@ -15,6 +15,7 @@ use crate::{
     Intents = Intents::none(),
     ActionState = ActionState::ready(),
     CommandBuffer = CommandBuffer::empty(),
+    Lock = Lock::none(),
     Hitstop = Hitstop::none(),
     Knockback = Knockback::none()
 )]
@@ -48,6 +49,8 @@ pub struct FighterProfile {
     /// Ticks an early command stays queued.
     pub buffer: u16,
     pub aim: Aim,
+    /// Metres within which an enemy can be locked on to. Going beyond it ends the lock.
+    pub lock_range: Length,
     pub dodge: Dodge,
 }
 
@@ -92,6 +95,7 @@ struct RawProfile {
     turn_speed: Length,
     buffer: u16,
     aim: Aim,
+    lock_range: Length,
     dodge: Dodge,
 }
 
@@ -116,6 +120,7 @@ impl TryFrom<RawProfile> for FighterProfile {
             turn_speed: raw.turn_speed,
             buffer: raw.buffer,
             aim: raw.aim,
+            lock_range: raw.lock_range,
             dodge: raw.dodge,
         })
     }
@@ -266,7 +271,7 @@ pub(crate) mod tests {
     pub(crate) const BRAWLER: &str = "(
         health: 100.0, poise: 20.0, poise_recovery: 60, radius: 0.5,
         speed: 6.0, turn_speed: 720.0, buffer: 8,
-        aim: (range: 3.0, half_arc: 60.0),
+        aim: (range: 3.0, half_arc: 60.0), lock_range: 10.0,
         dodge: (distance: 3.0, travel: 10, recovery: 5, invulnerable: (1, 8)),
     )";
 

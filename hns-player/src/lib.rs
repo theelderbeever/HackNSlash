@@ -3,7 +3,7 @@
 mod camera;
 mod input;
 
-use bevy::{app::RunFixedMainLoopSystems, prelude::*};
+use bevy::{app::RunFixedMainLoopSystems, input::InputSystems, prelude::*};
 
 pub use camera::{CameraSettings, IsometricCamera};
 pub use input::PlayerControlled;
@@ -18,6 +18,10 @@ impl Plugin for PlayerPlugin {
         app.insert_resource(self.camera)
             .insert_resource(input::Device::KeyboardAndMouse)
             .add_systems(Startup, camera::spawn)
+            .add_systems(
+                PreUpdate,
+                input::press_unmapped_triggers.after(InputSystems),
+            )
             .add_systems(
                 RunFixedMainLoop,
                 (

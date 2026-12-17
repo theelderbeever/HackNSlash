@@ -18,6 +18,11 @@ const PAD: [(GamepadButton, Command); 3] = [
     (GamepadButton::RightTrigger2, Command::Heavy),
     (GamepadButton::South, Command::Dodge),
 ];
+/// Where gilrs reports the triggers of a pad missing from its mapping database.
+const UNMAPPED_TRIGGERS: [(GamepadAxis, GamepadButton); 2] = [
+    (GamepadAxis::LeftZ, GamepadButton::LeftTrigger2),
+    (GamepadAxis::RightZ, GamepadButton::RightTrigger2),
+];
 const KEYS: [(KeyCode, Command); 3] = [
     (KeyCode::KeyJ, Command::Light),
     (KeyCode::KeyK, Command::Heavy),
@@ -43,6 +48,28 @@ pub(crate) enum Device {
 
 fn tilted(stick: Vec2) -> Option<Vec2> {
     (stick.length() > STICK_DEADZONE).then_some(stick)
+}
+
+/// Presses the trigger buttons of pads that only report their triggers as axes.
+///
+/// Must run after Bevy's `InputSystems`, which clears the previous frame's presses. Mapped pads
+/// never report these axes, so they are left alone.
+pub(crate) fn press_unmapped_triggers(mut gamepads: Query<(&mut Gamepad, &GamepadSettings)>) {
+    for (mut pad, settings) in &mut gamepads {
+        for (axis, button) in UNMAPPED_TRIGGERS {
+            let Some(travel) = pad.get(axis) else {
+                continue;
+            };
+            // A released trigger rests at -1 as an axis, but at 0 as a button.
+            let travel = f32::midpoint(travel, 1.0);
+            let thresholds = settings.get_button_settings(button);
+            if travel >= thresholds.press_threshold() {
+                pad.digital_mut().press(button);
+            } else if travel <= thresholds.release_threshold() {
+                pad.digital_mut().release(button);
+            }
+        }
+    }
 }
 
 /// Switches to whichever device was touched last.
@@ -139,7 +166,10 @@ mod tests {
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<AccumulatedMouseMotion>()
             .insert_resource(Device::KeyboardAndMouse)
-            .add_systems(Update, (detect_device, read).chain());
+            .add_systems(
+                Update,
+                (press_unmapped_triggers, detect_device, read).chain(),
+            );
         app.world_mut().spawn(Gamepad::default());
         app.world_mut().spawn((
             PlayerControlled,
@@ -178,6 +208,24 @@ mod tests {
         let intents = intents(&mut app);
         assert_eq!(intents.movement(), Vec2::ZERO);
         assert!(intents.heading().unwrap().dot(to_ground(Vec2::X)) > 0.999);
+    }
+
+    #[test]
+    fn unmapped_trigger_presses_once_per_pull() {
+        let mut app = app();
+        let mut pull = |value| {
+            tilt(&mut app, GamepadAxis::RightZ, value);
+            app.update();
+            let mut pads = app.world_mut().query::<&mut Gamepad>();
+            let mut pad = pads.single_mut(app.world_mut()).unwrap();
+            let pressed = pad.just_pressed(GamepadButton::RightTrigger2);
+            // Bevy does this at the start of every frame.
+            pad.digital_mut().clear();
+            pressed
+        };
+        // Resting, half pulled, pulled, held, released, pulled again.
+        let presses = [-1.0, 0.0, 1.0, 1.0, -1.0, 1.0].map(&mut pull);
+        assert_eq!(presses, [false, false, true, false, false, true]);
     }
 
     #[test]

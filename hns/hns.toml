@@ -2,8 +2,8 @@
 # as `HNS_WINDOW__WIDTH=1920`. Combat tuning lives in `assets/` and reloads while the game runs.
 
 [window]
-width = 1280
-height = 720
+width = 1920
+height = 1080
 
 [camera]
 view_height = 14.0

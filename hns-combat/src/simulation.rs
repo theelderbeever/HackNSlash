@@ -7,7 +7,9 @@ use crate::{
     action::Accepted, intent::CommandBuffer, lock::update_locks,
 };
 
-/// Every duration in combat data counts these ticks, so changing it rescales all timings.
+/// Ticks in a second of game time. Durations in combat data count ticks, and per-second values are
+/// converted with this. To change the pace of the game, run Bevy's `Time<Virtual>` faster or slower
+/// instead: changing this would change what every per-second value means.
 pub const SIMULATION_HZ: u16 = 60;
 
 /// Share of knockback speed kept each tick. Lower stops sooner over the same distance.

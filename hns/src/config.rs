@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use figment::{
     Figment,
     providers::{Env, Format, Toml},
@@ -12,9 +12,39 @@ const BUILT_IN: &str = include_str!("../hns.toml");
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub simulation: Simulation,
     pub window: Window,
     pub camera: Camera,
     pub duel: Duel,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Simulation {
+    pub pace: Pace,
+}
+
+/// How fast game time runs compared to real time: positive and finite.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(try_from = "f64")]
+pub struct Pace(f64);
+
+impl Pace {
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl TryFrom<f64> for Pace {
+    type Error = anyhow::Error;
+
+    fn try_from(pace: f64) -> Result<Self> {
+        if pace.is_finite() && pace > 0.0 {
+            Ok(Self(pace))
+        } else {
+            Err(anyhow!("pace must be a positive number, not {pace}"))
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,5 +93,12 @@ mod tests {
     #[test]
     fn built_in_settings_are_complete() {
         Config::load(None).unwrap();
+    }
+
+    #[test]
+    fn pace_must_be_positive() {
+        assert!(Pace::try_from(0.8).is_ok());
+        assert!(Pace::try_from(0.0).is_err());
+        assert!(Pace::try_from(f64::INFINITY).is_err());
     }
 }

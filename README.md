@@ -48,4 +48,5 @@ second. A file with a mistake is reported in the log and the previous version st
 - `fighters/`: health, poise, stamina, speed, dodge and lock range
 - `brains/`: attack patterns, rest between them and how often to dodge
 
-Window, camera and arena settings are in `hns/hns.toml`.
+Window, camera and arena settings are in `hns/hns.toml`, along with `pace`, the speed of the whole
+game. Override it for one run with `HNS_SIMULATION__PACE=0.8 cargo run`.

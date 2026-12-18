@@ -1,6 +1,11 @@
 # Built-in settings. Override any of them with `--config <file>` or an environment variable such
 # as `HNS_WINDOW__WIDTH=1920`. Combat tuning lives in `assets/` and reloads while the game runs.
 
+[simulation]
+# Speed of the whole game: 1.0 is normal, 0.8 is 20% slower, 1.25 is 25% faster. The camera keeps
+# real time.
+pace = 0.9
+
 [window]
 width = 1920
 height = 1080
